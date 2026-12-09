@@ -6,3 +6,4 @@ ISA 401: Business Intelligence \& Data Visualization, Andrew Rauscher, Semester:
 
 \- \*\*Tools this semester:\*\* R, RStudio, Git
 
+Used API's to build our Final Project
