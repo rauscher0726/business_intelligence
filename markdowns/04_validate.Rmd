@@ -1,0 +1,1136 @@
+---
+title: "04 - Validate and summarize"
+subtitle: "Does distance traveled affect NFL team records? Checks, validation table, and results"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Who did what in this step
+
+| Part | Team member | Validation and summary work |
+|---|---|---|
+| 1 | Andrew Rauscher | Rules for the API games and distances; win rate by distance and the distance-vs-margin trend (Tableau Charts 1 and 2) |
+| 2 | Evan Ticar | Rules for the ESPN schedules and skill-yards file, including a check of his yards against the nflverse player stats; his yards-by-trip analysis |
+| 3 | Jack Hibbard | Rules for the LLM extraction (checked against the article text, a second pattern-based read, and planted errors), the standings, and the two outlets; travel vs. record and vs. Vegas; his presentation charts |
+| 4 | Shared | Rules that compare the three members' data, how the three travel measures compare, the combined validation table, both datasets' overviews and data dictionaries, and limitations |
+
+Each rule in the validation table starts with the owner's name in brackets. Chunk labels start with `andrew-`, `evan-`, `jack-`, or `shared-`.
+
+```{r shared-packages, message=FALSE}
+library(dplyr)
+```
+
+```{r shared-read-data}
+root     <- if (basename(getwd()) == "markdowns") normalizePath("..") else getwd()
+proc_dir <- file.path(root, "data", "processed")
+
+# Final merged dataset (everyone's columns)
+merged        <- read.csv(file.path(proc_dir, "nfl_team_games_merged.csv"),
+                          stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+season_merged <- read.csv(file.path(proc_dir, "nfl_team_season_merged.csv"),
+                          stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+
+# Evan's cleaned files
+evan_skill  <- read.csv(file.path(proc_dir, "evan_skill_yards_by_game.csv"),
+                        stringsAsFactors = FALSE)
+evan_season <- read.csv(file.path(proc_dir, "evan_team_season_named.csv"),
+                        stringsAsFactors = FALSE)
+
+dim(merged)
+```
+
+```{r shared-rule-helper}
+# Each rule adds one row to the validation table:
+# the rule, how many rows break it, and what we did about it.
+rules <- list()
+
+add_rule <- function(rule, n_bad, action_if_found) {
+  rules[[length(rules) + 1]] <<- data.frame(
+    Rule = rule,
+    `Rows that break it` = n_bad,
+    `What we did` = ifelse(n_bad == 0, "None found, no action needed", action_if_found),
+    check.names = FALSE, stringsAsFactors = FALSE
+  )
+}
+```
+
+---
+
+# Part 1 - Andrew Rauscher: API games and distances
+
+## 1.1 Validation rules
+
+```{r andrew-rules}
+n_home_travel      <- sum(merged$home_away == "Home" & merged$travel_miles >= 1)
+n_home_travel_intl <- sum(merged$home_away == "Home" & merged$travel_miles >= 1 &
+                          merged$international)
+
+add_rule("[Andrew] A team appears once per game (no duplicate team-game rows)",
+         sum(duplicated(paste(merged$game_id, merged$team))),
+         "Removed the duplicate rows")
+
+add_rule("[Andrew] Every row has a travel distance (no failed coordinate joins)",
+         sum(is.na(merged$travel_miles)),
+         "Fixed the city spelling so the coordinates join")
+
+add_rule("[Andrew] Result is Win, Loss, Tie, or No contest",
+         sum(!merged$result %in% c("Win", "Loss", "Tie", "No contest")),
+         "Corrected the label")
+
+add_rule("[Andrew] win is blank only for ties and the no contest game",
+         sum(is.na(merged$win) & !merged$result %in% c("Tie", "No contest")),
+         "Recoded win from result")
+
+add_rule("[Andrew] point_margin equals team score minus opponent score",
+         sum(!is.na(merged$point_margin) &
+             merged$point_margin != merged$team_score - merged$opp_score),
+         "Recomputed point_margin")
+
+add_rule("[Andrew] Home teams do not travel",
+         n_home_travel,
+         sprintf(paste("Kept. %d are international games and %d is a game moved to a",
+                       "neutral site; the international column flags the games abroad"),
+                 n_home_travel_intl, n_home_travel - n_home_travel_intl))
+
+add_rule("[Andrew] Away teams travel at least 1 mile",
+         sum(merged$home_away == "Away" & merged$travel_miles < 1),
+         paste("Kept. These are visits to a shared stadium (Giants/Jets, Rams/Chargers);",
+               "the distance charts filter them out using travel_bucket"))
+
+season_rows <- table(merged$season)
+add_rule("[Andrew] Each season has 272 regular-season games (544 team rows)",
+         sum(season_rows != 544),
+         "Pulled the season from the API again")
+```
+
+The rows behind the two rules marked "Kept":
+
+```{r andrew-rule-rows}
+merged %>%
+  filter((home_away == "Home" & travel_miles >= 1) |
+         (home_away == "Away" & travel_miles < 1)) %>%
+  select(season, week, team, opponent, home_away, venue, venue_city,
+         travel_miles, international) %>%
+  arrange(desc(travel_miles))
+```
+
+## 1.2 Summary: win rate by distance (Tableau Chart 1)
+
+Away teams only, excluding the two games where the visiting team shared a stadium with the home team and did not travel. The last two columns are the values read from the Tableau chart.
+
+```{r andrew-chart1}
+tableau_chart1 <- tibble(
+  travel_bucket    = c("1 Under 500", "2 500-999", "3 1,000-1,499", "4 1,500+"),
+  tableau_games    = c(244, 247, 146, 177),
+  tableau_win_rate = c(0.42562, 0.46748, 0.43151, 0.47458)
+)
+
+chart1 <- merged %>%
+  filter(home_away == "Away", travel_bucket != "0 No travel") %>%
+  group_by(travel_bucket) %>%
+  summarise(games = n(),
+            away_win_rate = mean(win, na.rm = TRUE),
+            .groups = "drop") %>%
+  left_join(tableau_chart1, by = "travel_bucket") %>%
+  mutate(matches_tableau = games == tableau_games &
+                           abs(away_win_rate - tableau_win_rate) < 0.0005)
+
+knitr::kable(chart1, digits = 4)
+```
+
+Overall away win rate (the reference line in the chart):
+
+```{r andrew-overall-rate}
+mean(merged$win[merged$home_away == "Away" & merged$travel_miles >= 1], na.rm = TRUE)
+```
+
+## 1.3 Summary: distance vs. point margin (Tableau Chart 2)
+
+A linear regression of the away team's point margin on miles traveled, for away games with travel that ended in a win or loss. This should reproduce the Tableau trend model (about 811 games, slope near 0.0007, p-value near 0.26).
+
+```{r andrew-chart2}
+chart2_data <- merged %>%
+  filter(home_away == "Away", travel_miles >= 1, result %in% c("Win", "Loss"))
+
+nrow(chart2_data)   # 811
+
+model      <- lm(point_margin ~ travel_miles, data = chart2_data)
+coef_table <- coef(summary(model))
+coef_table
+
+coef_table["travel_miles", "Estimate"] * 1000   # points of margin per 1,000 miles
+```
+
+Robustness check without the international games, which can pull a trend line:
+
+```{r andrew-robustness}
+domestic <- chart2_data %>% filter(!international)
+
+nrow(domestic)
+coef(summary(lm(point_margin ~ travel_miles, data = domestic)))
+```
+
+---
+
+# Part 2 - Evan Ticar: ESPN schedules and skill-yards
+
+## 2.1 Validation rules
+
+```{r evan-rules}
+add_rule("[Evan] A team appears once per game in the skill-yards file",
+         sum(duplicated(paste(evan_skill$game_id, evan_skill$team))),
+         "Removed the duplicate rows")
+
+add_rule("[Evan] Yardage values are not negative",
+         sum(evan_skill$wr_rec_yards < 0 | evan_skill$te_rec_yards < 0 |
+             evan_skill$rb_rush_yards < 0 | evan_skill$rb_rec_yards < 0),
+         paste("Kept after review. Negative receiving yardage is possible in a single",
+               "game when a player loses yards on a catch; the values are small"))
+
+add_rule("[Evan] RB scrimmage yards equal rushing plus receiving yards",
+         sum(evan_skill$rb_scrimmage_yards !=
+             evan_skill$rb_rush_yards + evan_skill$rb_rec_yards),
+         "Recomputed rb_scrimmage_yards")
+
+add_rule("[Evan] Home games have 0 trip miles",
+         sum(evan_skill$game_site == "Home" & evan_skill$trip_miles_one_way != 0),
+         "Corrected the trip miles")
+
+add_rule("[Evan] Every team abbreviation maps to a team name",
+         sum(is.na(evan_skill$team_name) | is.na(evan_skill$opponent_name)),
+         "Added the missing abbreviation to the crosswalk")
+
+games_played <- evan_season$wins + evan_season$losses + evan_season$ties
+add_rule("[Evan] Each team plays 17 completed games per season (ESPN schedules)",
+         sum(games_played != 17),
+         paste("Kept. The suspended Bills-Bengals game is excluded, so Buffalo and",
+               "Cincinnati show 16 games in 2022"))
+
+add_rule("[Evan] Every ESPN team-season has road miles",
+         sum(is.na(evan_season$miles_traveled)),
+         "Added the missing stadium to the stadium table")
+```
+
+The yards in Evan's file are checked against the yards rebuilt from the nflverse player stats in step 2:
+
+```{r evan-yards-check}
+evan_rebuilt <- read.csv(file.path(proc_dir, "evan_yards_rebuilt.csv"), stringsAsFactors = FALSE)
+yard_cols    <- c("wr_rec_yards", "te_rec_yards", "rb_rush_yards", "rb_rec_yards",
+                  "rb_scrimmage_yards")
+
+yards_cmp <- evan_skill %>%
+  select(season, week, team, all_of(yard_cols)) %>%
+  left_join(evan_rebuilt %>% select(season, week, team, all_of(yard_cols)),
+            by = c("season", "week", "team"), suffix = c("", "_nflverse"))
+
+yard_diff <- abs(as.matrix(yards_cmp[yard_cols]) -
+                 as.matrix(yards_cmp[paste0(yard_cols, "_nflverse")]))
+yards_cmp$yards_mismatch <- is.na(yards_cmp$wr_rec_yards_nflverse) |
+                            rowSums(yard_diff > 0.5, na.rm = TRUE) > 0
+
+add_rule("[Evan] Yards in the skill-yards file match the nflverse weekly player stats",
+         sum(yards_cmp$yards_mismatch),
+         "Kept Evan's values; the differing team-games are listed below")
+
+nrow(yards_cmp)                    # 1630 team-games compared
+sum(yards_cmp$yards_mismatch)      # team-games that differ
+head(yards_cmp[yards_cmp$yards_mismatch, ], 20)
+```
+
+## 2.2 Summary: skill-position yards by trip length (Evan's analysis)
+
+Average yards per game in each travel group. This is Evan's analysis, run on the cleaned skill-yards file.
+
+```{r evan-summary-by-trip}
+evan_games <- evan_skill
+
+evan_summary_by_trip <- aggregate(
+  cbind(trip_miles_one_way, wr_rec_yards, te_rec_yards, rb_scrimmage_yards,
+        wr_rec_yards_vs_team_avg, te_rec_yards_vs_team_avg,
+        rb_scrimmage_yards_vs_team_avg) ~ trip_band,
+  data = evan_games, FUN = function(x) round(mean(x), 1))
+
+evan_summary_by_trip$games <-
+  as.vector(table(evan_games$trip_band)[evan_summary_by_trip$trip_band])
+
+evan_summary_by_trip
+```
+
+Among road games only, does a longer trip mean fewer yards?
+
+```{r evan-road-regressions}
+evan_road <- subset(evan_games, game_site != "Home")
+
+for (y in c("wr_rec_yards_vs_team_avg", "te_rec_yards_vs_team_avg",
+            "rb_scrimmage_yards_vs_team_avg")) {
+  fit <- lm(evan_road[[y]] ~ I(evan_road$trip_miles_one_way / 1000))
+  cat(sprintf("%-32s change per 1,000 miles: %5.1f yards  (p = %.2f)\n",
+              y, coef(fit)[2], summary(fit)$coefficients[2, 4]))
+}
+```
+
+```{r evan-barplot, fig.width=8, fig.height=5}
+m <- t(as.matrix(evan_summary_by_trip[, c("wr_rec_yards", "te_rec_yards",
+                                          "rb_scrimmage_yards")]))
+colnames(m) <- sub("^\\d\\. ", "", evan_summary_by_trip$trip_band)
+
+barplot(m, beside = TRUE, col = c("#257de0", "#f47230", "#00b894"),
+        ylab = "Yards per game", las = 2, cex.names = 0.7,
+        legend.text = c("WR receiving", "TE receiving", "RB rushing + receiving"),
+        args.legend = list(x = "topright", bty = "n", cex = 0.8))
+```
+
+---
+
+# Part 3 - Jack Hibbard: LLM audit, results, and charts
+
+```{r jack-options, include=FALSE}
+# Jack's files hid messages and warnings. This applies to his part only and is undone at the end.
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+```{r jack-packages}
+library(tidyverse)
+```
+
+## 3.1 Read
+
+```{r jack-read}
+raw_jack <- file.path(root, "data", "raw", "jack")
+fig_dir  <- file.path(root, "figures")
+dir.create(fig_dir, showWarnings = FALSE)
+
+final      <- read_csv(file.path(proc_dir, "jack_nfl_team_season_final.csv"), show_col_types = FALSE)
+travel     <- read_csv(file.path(proc_dir, "jack_travel_clean.csv"), show_col_types = FALSE)
+travel_all <- read_csv(file.path(proc_dir, "jack_travel_all_articles.csv"), show_col_types = FALSE)
+win_totals <- read_csv(file.path(proc_dir, "jack_win_totals_clean.csv"), show_col_types = FALSE)
+wt_all     <- read_csv(file.path(proc_dir, "jack_win_totals_all_articles.csv"), show_col_types = FALSE)
+standings  <- read_csv(file.path(proc_dir, "jack_standings_clean.csv"), show_col_types = FALSE)
+articles   <- read_rds(file.path(raw_jack, "articles_text.rds")) |> select(article_id, dataset, season, role, outlet, text)
+```
+
+## 3.2 A second read of every article, without the LLM
+
+Each article is also read with a pattern written for its layout. Where the LLM and the pattern give different numbers, at least one of them is wrong.
+
+```{r jack-regex-parse}
+names32  <- sort(unique(standings$team))                     # alphabetical = slideshow order
+nick     <- set_names(names32, str_to_lower(word(names32, -1)))   # "chargers" -> "Los Angeles Chargers"
+to_full  <- function(x) unname(nick[str_to_lower(word(str_squish(x), -1))])
+text_of  <- function(id) articles$text[articles$article_id == id]
+
+parse_layout <- function(id, pattern, cols, value_col) {
+  m <- str_match_all(text_of(id), pattern)[[1]][, -1, drop = FALSE]
+  as_tibble(m, .name_repair = "minimal") |> set_names(cols) |>
+    mutate(article_id = id, team = to_full(team),
+           parsed_value = parse_number(str_replace(.data[[value_col]], "(\\d)\\.(\\d{3})\\b", "\\1,\\2")),
+           parsed_tz = if ("tz" %in% cols) as.numeric(tz) else NA_real_) |>
+    filter(!is.na(team)) |>
+    distinct(article_id, team, .keep_all = TRUE) |>
+    select(article_id, team, parsed_value, parsed_tz)
+}
+
+num  <- "(\\d{1,2}[,.]\\d{3})"            # 6,442 (List Wire once writes 9.500)
+wt   <- "(\\d{1,2}(?:\\.5)?)"              # 10.5 or 9
+team_alt <- paste0("(", paste(names32, collapse = "|"), ")")
+
+parsed_travel <- bind_rows(
+  # 2022 Popejoy list: "1-Pittsburgh Steelers, 6,442 miles, 0 time zones"
+  parse_layout("2022_yahoofin", paste0("\\d{1,2}-([A-Za-z0-9 .]+?), ", num, "(?: miles)?, (\\d+) time zones"),
+               c("team", "miles", "tz"), "miles"),
+  # 2022 List Wire gallery: "32. Pittsburgh Steelers" (once "28, Chicago Bears"), photo credit,
+  # ad lines, then a caption; the last number in it is the miles ("nearly 25,000 ... call it 24,976")
+  parse_layout("2022_listwire", paste0("\\d{1,2}[.,] ", team_alt, "\\n(?:[^\\n]*\\n){0,5}?[^\\n]*\\b", num),
+               c("team", "miles"), "miles"),
+  # 2023 Yahoo gallery: team name, photo credit, "Total mileage: N", "Time zones: T"
+  parse_layout("2023_yahoo", paste0(team_alt, "\\n(?:[^\\n]*\\n){0,6}?Total mileage: ", num,
+                                    "\\n(?:Advertisement\\n)*Time zones: (\\d+)"), c("team", "miles", "tz"), "miles"),
+  # 49ers Webzone table: Team | Total | Per road trip | Time zones |
+  parse_layout("2023_49erswz", paste0("([A-Za-z0-9]+) \\| ", num, " \\| [0-9.,]+ \\| (\\d+) \\|"), c("team", "miles", "tz"), "miles"),
+  # CBS 2024 table: Team | Total | Time zones |
+  parse_layout("2024_cbs", paste0("([A-Z][A-Za-z0-9 .]+?) \\| ", num, " \\| (\\d{1,2}) \\|"), c("team", "miles", "tz"), "miles"),
+  # Bleacher Report 2024 list: "Team: N miles"
+  parse_layout("2024_br", paste0("([A-Z][A-Za-z0-9 .]+?): ", num, " miles"), c("team", "miles"), "miles")
+)
+
+parsed_wt <- bind_rows(
+  # 2022 Yahoo: "Kansas City Chiefs (10.5):" / "Miami Dolphins, (8.5):" / "NEW YORK JETS (5.5):"
+  parse_layout("2022_wt_yahoo", paste0("([A-Za-z0-9 .]+?),? \\(", wt, "\\):"), c("team", "wt"), "wt"),
+  # 2022 SI: team name in capitals, one layout line, then "Over/under 10.5 wins:"
+  parse_layout("2022_wt_si", paste0("\\n([A-Z0-9 .]{5,})\\n(?:qv[^\\n]*\\n)?Over/under ", wt, "(?: wins)?:"), c("team", "wt"), "wt"),
+  # 2023 Fox / 2024 Fox: team name line directly above "Over/Under: 10.5"
+  parse_layout("2023_wt_fox", paste0("\\n([A-Z][A-Za-z0-9 .]+?):? ?\\nOver/Under: ", wt), c("team", "wt"), "wt"),
+  parse_layout("2024_wt_fox", paste0("\\n([A-Z][A-Za-z0-9 .]+?):? ?\\nOver/Under: ", wt), c("team", "wt"), "wt"),
+  # 2024 SBD table: Team | Opening | Current | Over odds | Under odds  -> current line
+  parse_layout("2024_wt_sbd", paste0("([A-Z][A-Za-z0-9 .]+?) \\| ", wt, " \\| ", wt, " \\|"), c("team", "open", "wt"), "wt"),
+  # 2023 Bleacher Report slideshow: no team names in the text (only photo captions), but the 32
+  # slides run in alphabetical order, so slide i = team i. Captions are checked for the nickname.
+  {
+    vals <- str_match_all(text_of("2023_wt_br"), "Over/Under: (\\d{1,2}(?:\\.5)?) Wins")[[1]][, 2]
+    stopifnot(length(vals) == 32)
+    tibble(article_id = "2023_wt_br", team = names32, parsed_value = as.numeric(vals), parsed_tz = NA_real_)
+  }
+)
+
+bind_rows(parsed_travel, parsed_wt) |> count(article_id, name = "teams_parsed")
+```
+
+## 3.3 LLM vs. the pattern-based read
+
+```{r jack-cross-check}
+cross_travel <- travel_all |>
+  select(article_id, team, llm_value = miles_traveled, llm_tz = time_zones_crossed) |>
+  full_join(parsed_travel, by = c("article_id", "team")) |> mutate(dataset = "travel")
+cross_wt <- wt_all |>
+  select(article_id, team, llm_value = win_total) |>
+  full_join(parsed_wt, by = c("article_id", "team")) |> mutate(dataset = "win_total")
+cross_check <- bind_rows(cross_travel, cross_wt)
+
+cross_check |> group_by(dataset, article_id) |>
+  summarise(teams = n(), value_agree = sum(llm_value == parsed_value, na.rm = TRUE),
+            tz_compared = sum(!is.na(parsed_tz)), tz_agree = sum(llm_tz == parsed_tz, na.rm = TRUE),
+            .groups = "drop")
+```
+
+## 3.4 Primary outlet vs. second outlet
+
+```{r jack-sources}
+travel_compare <- travel |> filter(!is.na(alt_miles)) |>
+  select(season, team, primary_source = travel_source, miles_traveled, time_zones_crossed,
+         second_outlet = alt_travel_source, second_miles = alt_miles, second_tz = alt_tz, travel_disputed)
+travel_compare |> group_by(season, primary_source, second_outlet) |>
+  summarise(teams_compared = n(), disputed = sum(travel_disputed), .groups = "drop")
+
+wt_compare <- win_totals |> filter(!is.na(alt_win_total))
+wt_compare |> group_by(season, wt_source, alt_wt_source) |>
+  summarise(teams_compared = n(), exact = sum(wt_gap == 0), within_1 = sum(abs(wt_gap) <= 1),
+            r = round(cor(win_total, alt_win_total), 3), .groups = "drop")
+
+league_wt <- win_totals |> group_by(season) |> summarise(teams = n(), sum_of_win_totals = sum(win_total))
+league_wt
+```
+
+## 3.5 Validation rules
+
+```{r jack-rules}
+fmt_miles <- \(x) scales::comma(x, accuracy = 1)                       # 37086 -> "37,086"
+dotted    <- \(x) str_replace(fmt_miles(x), ",", ".")                    # "9.500" (one List Wire typo)
+fmt_wt    <- \(x) as.character(x)                                        # 10.5 -> "10.5", 9 -> "9"
+
+audit <- bind_rows(
+  travel_all |> transmute(dataset = "travel", article_id, team, evidence,
+                          as_written = fmt_miles(miles_traveled), alt_written = dotted(miles_traveled)),
+  wt_all |> transmute(dataset = "win_total", article_id, team, evidence,
+                      as_written = fmt_wt(win_total), alt_written = fmt_wt(win_total))
+) |>
+  left_join(select(articles, article_id, text), by = "article_id") |>
+  mutate(value_in_text    = str_detect(text, fixed(as_written)) | str_detect(text, fixed(alt_written)),
+         evidence_in_text = str_detect(str_squish(text), fixed(str_squish(evidence))),
+         evidence_has_num = str_detect(evidence, fixed(as_written)) | str_detect(evidence, fixed(alt_written)))
+
+jack_rules <- list(
+  "LLM: same team twice in one article" =
+    bind_rows(travel_all, wt_all) |> filter(!is.na(team)) |> count(article_id, team) |> filter(n > 1),
+  "LLM: primary article without exactly 32 teams (travel)" =
+    travel |> filter(teams_reported != 32) |> distinct(season, .keep_all = TRUE),
+  "Primary win-total article without 32 teams (gap filled from the second outlet)" =
+    win_totals |> filter(wt_filled_from_secondary),
+  "LLM: value not in the article text (possible hallucination)" = audit |> filter(!value_in_text),
+  "LLM: evidence quote not found word for word in the article" = audit |> filter(!evidence_in_text),
+  "LLM: evidence quote does not contain the extracted value"   = audit |> filter(!evidence_has_num),
+  "LLM: disagrees with the rule-based parse" =
+    cross_check |> filter(is.na(llm_value) | is.na(parsed_value) | llm_value != parsed_value |
+                          (!is.na(parsed_tz) & coalesce(llm_tz != parsed_tz, TRUE))),
+  "LLM: impossible miles (< 5,000 or > 45,000)" =
+    travel_all |> filter(miles_traveled < 5000 | miles_traveled > 45000),
+  "LLM: impossible time zones (< 0 or > 60)" =
+    travel_all |> filter(time_zones_crossed < 0 | time_zones_crossed > 60),
+  "LLM: impossible win total (< 2.5 or > 13.5)" =
+    wt_all |> filter(win_total < 2.5 | win_total > 13.5),
+  "LLM: a season's 32 win totals don't add up to about 272 games (265–280)" =
+    league_wt |> filter(sum_of_win_totals < 265 | sum_of_win_totals > 280),
+  "Failed join: LLM row with no matching record" =
+    bind_rows(anti_join(travel, standings, by = c("team", "season")),
+              anti_join(win_totals, standings, by = c("team", "season"))),
+  "Missing: team-season without miles or win total" =
+    final |> filter(!has_travel | !has_win_total),
+  "Records: games played is not 17 (except the cancelled 2022 Bills-Bengals game)" =
+    standings |> filter(games != 17, !(season == 2022 & team %in% c("Buffalo Bills", "Cincinnati Bengals") & games == 16)),
+  "Records: home + road games don't equal games played" =
+    standings |> filter(home_wins + home_losses + home_ties + road_games != games),
+  "Sources disagree: second travel copy differs (primary kept)" =
+    travel_compare |> filter(travel_disputed),
+  "Sources disagree: second win total differs by more than 1 win (primary kept)" =
+    wt_compare |> filter(wt_disputed)
+)
+```
+
+```{r jack-table}
+id_of <- function(df) {
+  if (nrow(df) == 0) return(character())
+  if (all(c("team", "season") %in% names(df))) return(paste(df$season, df$team))
+  if (all(c("team", "article_id") %in% names(df))) return(paste(df$article_id, df$team))
+  paste("season", df$season)
+}
+jack_validation_table <- imap_dfr(jack_rules, \(df, rule) tibble(
+  rule        = rule,
+  rows_broken = nrow(df),
+  examples    = paste(head(id_of(df), 4), collapse = "; ")
+))
+knitr::kable(jack_validation_table)
+write_csv(jack_validation_table, file.path(proc_dir, "jack_validation_table.csv"))
+write_csv(bind_rows(
+  travel_compare |> filter(travel_disputed) |> mutate(dataset = "travel", .before = 1),
+  wt_compare |> filter(wt_disputed) |> mutate(dataset = "win_total", .before = 1)),
+  file.path(proc_dir, "jack_source_disagreements.csv"))
+```
+
+Jack's rules also go into the team's validation table (section 4), with what was done about each.
+
+```{r jack-to-shared-table}
+jack_actions <- c(
+  "LLM: same team twice in one article" =
+    "Step 02 stops with an error, so the article is re-extracted before any data is built",
+  "LLM: primary article without exactly 32 teams (travel)" =
+    "Kept the teams the article lists; teams without miles show up under the 'Missing' rule",
+  "Primary win-total article without 32 teams (gap filled from the second outlet)" =
+    "Used the second outlet's line and marked it in wt_filled_from_secondary",
+  "LLM: value not in the article text (possible hallucination)" =
+    "Checked by hand against the article text",
+  "LLM: evidence quote not found word for word in the article" =
+    "Checked by hand against the article text",
+  "LLM: evidence quote does not contain the extracted value" =
+    "Checked by hand against the article text",
+  "LLM: disagrees with the rule-based parse" =
+    "Checked by hand against the article text. Jack's recorded results (section 3.10) say the LLM was right where the two differ, because it did math the article implied, so the LLM value was kept",
+  "LLM: impossible miles (< 5,000 or > 45,000)" =
+    "Re-extract the article",
+  "LLM: impossible time zones (< 0 or > 60)" =
+    "Re-extract the article",
+  "LLM: impossible win total (< 2.5 or > 13.5)" =
+    "Re-extract the article",
+  "LLM: a season's 32 win totals don't add up to about 272 games (265–280)" =
+    "Re-check that season's win-total articles",
+  "Failed join: LLM row with no matching record" =
+    "Fix the team name so it matches the standings",
+  "Missing: team-season without miles or win total" =
+    "Left blank and flagged in has_travel and has_win_total",
+  "Records: games played is not 17 (except the cancelled 2022 Bills-Bengals game)" =
+    "Re-pull the ESPN standings",
+  "Records: home + road games don't equal games played" =
+    "Re-pull the ESPN standings",
+  "Sources disagree: second travel copy differs (primary kept)" =
+    "Kept the primary outlet's figure; the rows are saved in jack_source_disagreements.csv and tested in the sensitivity check (3.8)",
+  "Sources disagree: second win total differs by more than 1 win (primary kept)" =
+    "Kept the primary outlet's line; the rows are saved in jack_source_disagreements.csv and tested in the sensitivity check (3.8)"
+)
+stopifnot(setequal(names(jack_actions), names(jack_rules)))
+
+for (r in names(jack_rules)) {
+  add_rule(paste("[Jack]", r), nrow(jack_rules[[r]]), jack_actions[[r]])
+}
+```
+
+## 3.6 Planted errors
+
+Copies of the LLM output with six deliberate errors are run through the same checks, to show the checks catch them. Knitting stops if one is missed.
+
+```{r jack-planted-checks}
+llm_checks <- function(tr, wt) {
+  aud <- bind_rows(
+    tr |> transmute(article_id, team, evidence,
+                    as_written = fmt_miles(miles_traveled), alt_written = dotted(miles_traveled)),
+    wt |> transmute(article_id, team, evidence,
+                    as_written = fmt_wt(win_total), alt_written = fmt_wt(win_total))
+  ) |>
+    left_join(select(articles, article_id, text), by = "article_id") |>
+    mutate(value_in_text    = str_detect(text, fixed(as_written)) | str_detect(text, fixed(alt_written)),
+           evidence_in_text = str_detect(str_squish(text), fixed(str_squish(evidence))),
+           evidence_has_num = str_detect(evidence, fixed(as_written)) | str_detect(evidence, fixed(alt_written)))
+  cc <- bind_rows(
+    tr |> select(article_id, team, llm_value = miles_traveled, llm_tz = time_zones_crossed) |>
+      full_join(parsed_travel, by = c("article_id", "team")),
+    wt |> select(article_id, team, llm_value = win_total) |>
+      full_join(parsed_wt, by = c("article_id", "team"))
+  )
+  c("Same team twice in one article" =
+      nrow(bind_rows(tr, wt) |> filter(!is.na(team)) |> count(article_id, team) |> filter(n > 1)),
+    "Value not in the article text"             = sum(!aud$value_in_text, na.rm = TRUE),
+    "Evidence quote not in the article"         = sum(!aud$evidence_in_text, na.rm = TRUE),
+    "Evidence quote does not contain the value" = sum(!aud$evidence_has_num, na.rm = TRUE),
+    "Disagrees with the rule-based parse" =
+      nrow(filter(cc, is.na(llm_value) | is.na(parsed_value) | llm_value != parsed_value |
+                      (!is.na(parsed_tz) & coalesce(llm_tz != parsed_tz, TRUE)))),
+    "Impossible miles, time zones, or win total" =
+      sum(tr$miles_traveled < 5000 | tr$miles_traveled > 45000, na.rm = TRUE) +
+      sum(tr$time_zones_crossed < 0 | tr$time_zones_crossed > 60, na.rm = TRUE) +
+      sum(wt$win_total < 2.5 | wt$win_total > 13.5, na.rm = TRUE))
+}
+
+# On the real data, llm_checks() must give the same counts as the validation table.
+baseline <- llm_checks(travel_all, wt_all)
+stopifnot(
+  baseline[["Same team twice in one article"]]            == nrow(jack_rules[["LLM: same team twice in one article"]]),
+  baseline[["Value not in the article text"]]             == nrow(jack_rules[["LLM: value not in the article text (possible hallucination)"]]),
+  baseline[["Evidence quote not in the article"]]         == nrow(jack_rules[["LLM: evidence quote not found word for word in the article"]]),
+  baseline[["Evidence quote does not contain the value"]] == nrow(jack_rules[["LLM: evidence quote does not contain the extracted value"]]),
+  baseline[["Disagrees with the rule-based parse"]]       == nrow(jack_rules[["LLM: disagrees with the rule-based parse"]])
+)
+baseline
+```
+
+```{r jack-planted-run}
+plants <- list(
+  "Changed win total (2024 SBD Chiefs 11.5 -> 9.5)" = list(
+    tr = travel_all,
+    wt = wt_all |> mutate(win_total = if_else(article_id == "2024_wt_sbd" & team == "Kansas City Chiefs", 9.5, win_total))),
+  "Made-up win total (2022 Yahoo: Browns 8.5, not in the article)" = list(
+    tr = travel_all,
+    wt = bind_rows(wt_all, filter(wt_all, article_id == "2022_wt_yahoo", team == "Kansas City Chiefs") |>
+                     mutate(team = "Cleveland Browns", win_total = 8.5, evidence = "Cleveland Browns (8.5)"))),
+  "Fake evidence quote (2023 Yahoo Seahawks)" = list(
+    tr = travel_all |> mutate(evidence = if_else(article_id == "2023_yahoo" & team == "Seattle Seahawks",
+                                                 "Total mileage: 31,600 miles, the most in the NFL", evidence)),
+    wt = wt_all),
+  "Transposed miles (2024 CBS Seahawks 25,797 -> 27,597)" = list(
+    tr = travel_all |> mutate(miles_traveled = if_else(article_id == "2024_cbs" & team == "Seattle Seahawks", 27597, miles_traveled)),
+    wt = wt_all),
+  "Wrong time zones (2023 49ers Webzone Broncos 32 -> 23)" = list(
+    tr = travel_all |> mutate(time_zones_crossed = if_else(article_id == "2023_49erswz" & team == "Denver Broncos", 23, time_zones_crossed)),
+    wt = wt_all),
+  "Duplicate row (2024 Bleacher Report Dolphins twice)" = list(
+    tr = bind_rows(travel_all, filter(travel_all, article_id == "2024_br", team == "Miami Dolphins")),
+    wt = wt_all)
+)
+
+planted_results <- imap_dfr(plants, \(p, error) {
+  fired <- llm_checks(p$tr, p$wt) - baseline        # extra rows each rule flags vs. the real data
+  tibble(error_planted = error,
+         rules_that_caught_it = paste(names(fired)[fired > 0], collapse = "; "),
+         caught = any(fired > 0))
+})
+knitr::kable(planted_results)
+stopifnot(all(planted_results$caught))              # knitting stops if a check ever misses one
+c(planted = nrow(planted_results), caught = sum(planted_results$caught))
+```
+
+## 3.7 Results: travel vs. record and vs. Vegas
+
+```{r jack-summaries}
+c(team_seasons = nrow(final), with_miles = sum(final$has_travel), with_win_total = sum(final$has_win_total))
+
+cor_row <- function(df, x, y, label) {
+  ct <- cor.test(df[[x]], df[[y]])
+  tibble(cut = label, n = nrow(df), x = x, y = y, r = round(unname(ct$estimate), 3), p = round(ct$p.value, 3))
+}
+results <- bind_rows(
+  cor_row(final, "miles_z", "win_pct",       "Raw: miles vs. win %"),
+  cor_row(final, "miles_z", "road_win_pct",  "Raw: miles vs. road win %"),
+  cor_row(final, "win_total", "wins_17",     "Check: Vegas win total vs. actual wins"),
+  cor_row(final, "miles_z", "win_total",     "Confounder: miles vs. Vegas win total"),
+  cor_row(final, "miles_z", "wins_vs_vegas", "Main: miles vs. wins vs. Vegas"),
+  cor_row(final, "tz_z",    "wins_vs_vegas", "Main: time zones vs. wins vs. Vegas"),
+  map_dfr(2022:2024, \(s) cor_row(filter(final, season == s), "miles_z", "wins_vs_vegas", paste(s, "only")))
+)
+knitr::kable(results)
+write_csv(results, file.path(proc_dir, "jack_results_correlations.csv"))
+
+# Same question as a regression: win % explained by the Vegas expectation, plus miles.
+jack_model <- lm(win_pct ~ I(win_total / 17) + miles_z, data = final)
+model_table <- broom::tidy(jack_model) |> mutate(across(where(is.numeric), \(v) round(v, 4)))
+knitr::kable(model_table)
+write_csv(model_table, file.path(proc_dir, "jack_results_regression.csv"))
+
+tiers <- final |>
+  group_by(travel_tier) |>
+  summarise(team_seasons = n(), avg_win_total = mean(win_total), avg_wins_17 = mean(wins_17),
+            avg_wins_vs_vegas = mean(wins_vs_vegas), over_rate = mean(vegas_result == "Over"),
+            win_pct = mean(win_pct), road_win_pct = mean(road_win_pct), .groups = "drop") |>
+  arrange(match(travel_tier, c("Top 8 (most miles)", "Middle 16", "Bottom 8 (fewest miles)")))
+knitr::kable(tiers, digits = 3)
+write_csv(tiers, file.path(proc_dir, "jack_results_tiers.csv"))
+top <- filter(final, travel_tier == "Top 8 (most miles)")
+bot <- filter(final, travel_tier == "Bottom 8 (fewest miles)")
+c(p_raw_win_top_vs_bottom   = t.test(top$win_pct, bot$win_pct)$p.value,
+  p_vs_vegas_top_vs_bottom  = t.test(top$wins_vs_vegas, bot$wins_vs_vegas)$p.value)
+```
+
+## 3.8 Sensitivity: rows where the two outlets disagree
+
+```{r jack-sensitivity}
+rez <- \(df) df |> group_by(season) |>
+  mutate(miles_z = (miles_traveled - mean(miles_traveled)) / sd(miles_traveled)) |> ungroup() |>
+  mutate(wins_vs_vegas = wins_17 - win_total)
+alt_version <- final |>
+  mutate(miles_traveled = if_else(travel_disputed & !is.na(alt_miles), alt_miles, miles_traveled),
+         win_total = if_else(wt_disputed, alt_win_total, win_total)) |> rez()
+
+sensitivity <- bind_rows(
+  cor_row(final, "miles_z", "wins_vs_vegas",                       "Primary values (main result)"),
+  cor_row(alt_version, "miles_z", "wins_vs_vegas",                 "Disputed rows use the second outlet"),
+  cor_row(filter(final, !any_disputed), "miles_z", "wins_vs_vegas", "Disputed rows dropped")
+)
+knitr::kable(sensitivity)
+write_csv(sensitivity, file.path(proc_dir, "jack_results_sensitivity.csv"))
+```
+
+```{r jack-charts, fig.width = 8, fig.height = 4.5}
+final |>
+  ggplot(aes(miles_z, wins_vs_vegas)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_point(aes(colour = factor(season))) +
+  geom_smooth(method = "lm", se = FALSE, colour = "grey30", linewidth = 0.6) +
+  labs(title = "More travel vs. beating or missing the Vegas win total, 2022–2024",
+       x = "Projected miles (z-score within season; 0 = average team)",
+       y = "Wins vs. preseason win total", colour = "Season",
+       caption = "Sources: Speros travel figures and late-preseason win totals (LLM-extracted from news articles); ESPN standings") +
+  theme_minimal()
+
+final |>
+  ggplot(aes(travel_tier, wins_vs_vegas)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_boxplot(fill = "#dbe7f3") +
+  labs(title = "Wins vs. Vegas by travel tier, 2022–2024 (96 team-seasons)", x = NULL,
+       y = "Wins vs. preseason win total") +
+  theme_minimal()
+```
+
+## 3.9 Presentation charts
+
+These come from Jack's separate charts file, moved here because the project has four steps. Each chart is saved to `figures/` and shown below. Some chart titles contain numbers typed in by hand (for example "2.5–4.6×", "54%", and "38%"); the code prints the computed values next to them, so check that they still match after a re-run.
+
+```{r jack-chart-setup}
+final <- read_csv(file.path(proc_dir, "jack_nfl_team_season_final.csv"), show_col_types = FALSE) |>
+  group_by(season) |>
+  # plain-English travel measure: +0.4 = flew 40% more miles than that season's average team
+  mutate(miles_vs_avg = miles_traveled / mean(miles_traveled) - 1) |>
+  ungroup() |>
+  mutate(top8 = travel_tier == "Top 8 (most miles)",
+         highlight = if_else(top8, "8 most-traveled teams that season", "All other teams"))
+
+accent <- "#257de0"; context <- "#b4b4b4"; ink <- "#191919"; ink2 <- "#666666"
+src_line <- "Source: Speros travel projections and late-preseason win totals, LLM-extracted from news articles; ESPN standings. 96 team-seasons, 2022–2024."
+
+theme_jack <- theme_minimal(base_size = 12, base_family = "Helvetica") +
+  theme(plot.title = element_text(face = "bold", colour = ink, size = 15),
+        plot.subtitle = element_text(colour = ink2, size = 11, margin = margin(b = 10)),
+        plot.caption = element_text(colour = ink2, size = 8, hjust = 0),
+        plot.title.position = "plot", plot.caption.position = "plot",
+        axis.title = element_text(colour = ink2, size = 10),
+        axis.text = element_text(colour = ink2),
+        panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(colour = "#ececec", linewidth = 0.4),
+        legend.position = "top", legend.justification = "left", legend.title = element_blank())
+
+# Save the chart to figures/ and show that same file on the page
+save_fig <- function(p, name, w = 9, h = 5.2) {
+  ggsave(file.path(fig_dir, name), p, width = w, height = h, dpi = 200, bg = "white")
+  knitr::include_graphics(file.path(fig_dir, name))
+}
+```
+
+```{r jack-chart1, out.width="100%"}
+hook <- final |>
+  filter(season == 2022, team %in% c("Seattle Seahawks", "Denver Broncos")) |>
+  mutate(label = paste0(team, "\n", scales::comma(miles_traveled), " miles (#", miles_rank, " in the NFL)"))
+hook |> select(team, miles_traveled, miles_rank, win_total, wins, wins_vs_vegas)
+
+p1 <- ggplot(hook, aes(y = fct_reorder(label, miles_traveled))) +
+  geom_segment(aes(x = win_total, xend = wins_17, yend = label), colour = context, linewidth = 1.2) +
+  geom_point(aes(x = win_total), shape = 21, fill = "white", colour = ink2, size = 5, stroke = 1.2) +
+  geom_point(aes(x = wins_17), colour = accent, size = 5) +
+  geom_text(aes(x = win_total, label = paste0("Vegas: ", win_total)), vjust = -1.4, colour = ink2, size = 3.6) +
+  geom_text(aes(x = wins_17, label = paste0("Won: ", wins)), vjust = -1.4, colour = ink, size = 3.6, fontface = "bold") +
+  scale_x_continuous(limits = c(3, 12), breaks = seq(3, 12, 1)) +
+  labs(title = "Two of 2022's most-traveled teams had opposite seasons",
+       subtitle = "Preseason Vegas win total (open circle) vs. actual wins (blue)",
+       x = "Wins", y = NULL, caption = src_line) +
+  theme_jack + theme(panel.grid.major.y = element_blank())
+save_fig(p1, "jack_chart1_seahawks_vs_broncos.png", h = 3.6)
+```
+
+```{r jack-chart2, out.width="100%"}
+p2 <- final |>
+  arrange(season, miles_traveled) |>
+  mutate(abbr_season = fct_inorder(paste(team_abbr, season, sep = "__"))) |>   # sort within each season
+  ggplot(aes(miles_traveled, abbr_season, fill = highlight)) +
+  geom_col(width = 0.75) +
+  scale_y_discrete(labels = \(x) sub("__.*", "", x)) +
+  facet_wrap(~season, scales = "free_y") +
+  scale_fill_manual(values = c("8 most-traveled teams that season" = accent, "All other teams" = context)) +
+  scale_x_continuous(labels = scales::label_comma(scale = 1e-3, suffix = "k"), expand = expansion(c(0, 0.05))) +
+  labs(title = "The most-traveled teams fly 2.5–4.6× the miles of the least-traveled",
+       subtitle = "Projected regular-season travel miles by team",
+       x = "Miles", y = NULL, caption = src_line) +
+  theme_jack + theme(axis.text.y = element_text(size = 6.5), panel.grid.major.y = element_blank())
+save_fig(p2, "jack_chart2_miles_by_team.png", w = 10, h = 8)
+
+final |> group_by(season) |> summarise(min = min(miles_traveled), max = max(miles_traveled), ratio = round(max / min, 1))
+```
+
+```{r jack-chart3, out.width="100%"}
+r_raw <- cor.test(final$miles_vs_avg, final$win_pct)
+p3 <- ggplot(final, aes(miles_vs_avg, win_pct)) +
+  geom_smooth(method = "lm", se = FALSE, colour = ink2, linewidth = 0.6, linetype = "dashed") +
+  geom_point(aes(colour = highlight), size = 2.8, alpha = 0.9) +
+  scale_colour_manual(values = c("8 most-traveled teams that season" = accent, "All other teams" = context)) +
+  scale_y_continuous(labels = scales::percent) +
+  annotate("text", x = 0.7, y = 0.08, hjust = 1, colour = ink, size = 3.8,
+           label = sprintf("r = %.2f: no relationship", r_raw$estimate)) +
+  scale_x_continuous(labels = \(v) sprintf("%+d%%", round(100 * v))) +
+  labs(title = "More miles, same records",
+       subtitle = "Each dot is one team in one season. The trend line is flat.",
+       x = "Miles traveled vs. that season's average team (+50% = 50% more miles)", y = "Win % (regular season)", caption = src_line) +
+  theme_jack
+save_fig(p3, "jack_chart3_miles_vs_win_pct.png")
+```
+
+```{r jack-chart4, out.width="100%"}
+r_vegas <- cor.test(final$win_total, final$wins_17)
+p4 <- ggplot(final, aes(win_total, wins_17)) +
+  geom_abline(slope = 1, intercept = 0, colour = ink2, linetype = "dashed", linewidth = 0.5) +
+  geom_point(aes(colour = highlight), size = 2.8, alpha = 0.9, position = position_jitter(width = 0.08, height = 0, seed = 1)) +
+  scale_colour_manual(values = c("8 most-traveled teams that season" = accent, "All other teams" = context)) +
+  annotate("text", x = 4.2, y = 14.6, hjust = 0, colour = ink2, size = 3.4, label = "Above the line = beat Vegas") +
+  annotate("text", x = 11.6, y = 2.6, hjust = 1, colour = ink2, size = 3.4, label = "Below = fell short") +
+  annotate("text", x = 11.6, y = 1.4, hjust = 1, colour = ink, size = 3.8,
+           label = sprintf("r = %.2f · average miss %.1f wins", r_vegas$estimate, mean(abs(final$wins_vs_vegas)))) +
+  scale_x_continuous(breaks = 3:12) + scale_y_continuous(breaks = seq(0, 16, 2)) +
+  labs(title = "Vegas already prices in how good a team is",
+       subtitle = "Preseason win total vs. actual wins (17-game basis). Dashed line = won exactly what Vegas expected.",
+       x = "Vegas preseason win total", y = "Actual wins", caption = src_line) +
+  theme_jack
+save_fig(p4, "jack_chart4_vegas_vs_actual_wins.png")
+```
+
+```{r jack-chart5, out.width="100%"}
+r_main <- cor.test(final$miles_vs_avg, final$wins_vs_vegas)
+callouts <- final |>
+  filter((season == 2022 & team %in% c("Seattle Seahawks", "Denver Broncos")) |
+         (season == 2024 & team == "Los Angeles Chargers")) |>
+  mutate(lab = paste(season, word(team, -1)))
+p5 <- ggplot(final, aes(miles_vs_avg, wins_vs_vegas)) +
+  geom_hline(yintercept = 0, colour = ink2, linewidth = 0.5) +
+  geom_smooth(method = "lm", se = FALSE, colour = ink2, linewidth = 0.6, linetype = "dashed") +
+  geom_point(aes(colour = highlight), size = 2.8, alpha = 0.9) +
+  geom_text(data = callouts, aes(label = lab), colour = ink, size = 3.3, nudge_x = 0.03, nudge_y = 0.45, hjust = 0) +
+  scale_colour_manual(values = c("8 most-traveled teams that season" = accent, "All other teams" = context)) +
+  annotate("text", x = -0.6, y = 7.2, hjust = 0, colour = ink, size = 3.8,
+           label = sprintf("r = %.2f: no relationship", r_main$estimate)) +
+  scale_x_continuous(limits = c(NA, 0.95), labels = \(v) sprintf("%+d%%", round(100 * v))) +
+  scale_y_continuous(breaks = seq(-6, 8, 2), labels = \(v) ifelse(v > 0, paste0("+", v), v)) +
+  labs(title = "Heavy travelers beat Vegas as often as anyone",
+       subtitle = "Above the line at 0 = won more than Vegas expected. The trend line lies on it.",
+       x = "Miles traveled vs. that season's average team (+50% = 50% more miles)",
+       y = "Wins above (+) or below (-) the Vegas win total", caption = src_line) +
+  theme_jack
+save_fig(p5, "jack_chart5_miles_vs_wins_vs_vegas.png")
+```
+
+```{r jack-chart6, out.width="100%"}
+tiers <- final |>
+  group_by(travel_tier) |>
+  summarise(n = n(), avg = mean(wins_vs_vegas), over = mean(vegas_result == "Over"), .groups = "drop") |>
+  mutate(travel_tier = factor(travel_tier, c("Top 8 (most miles)", "Middle 16", "Bottom 8 (fewest miles)")),
+         label = sprintf("%+.1f wins · %d%% beat Vegas", avg, round(100 * over)))
+tiers
+p_tier <- t.test(final$wins_vs_vegas[final$travel_tier == "Top 8 (most miles)"],
+                 final$wins_vs_vegas[final$travel_tier == "Bottom 8 (fewest miles)"])$p.value
+tier_levels <- c("Top 8 (most miles)", "Middle 16", "Bottom 8 (fewest miles)")
+# Each team-season is a dot (spread vertically so equal values don't hide each other); the black tick
+# is the tier average. ISA 401 Class 20: don't show a mean as a bar; show the points.
+p6 <- final |>
+  mutate(travel_tier = factor(travel_tier, rev(tier_levels))) |>
+  ggplot(aes(wins_vs_vegas, travel_tier)) +
+  geom_vline(xintercept = 0, colour = ink2, linewidth = 0.5) +
+  geom_point(aes(colour = highlight), size = 2.4, alpha = 0.85,
+             position = position_jitter(width = 0, height = 0.18, seed = 1)) +
+  geom_point(data = tiers |> mutate(travel_tier = factor(travel_tier, rev(tier_levels))),
+             aes(avg, travel_tier), shape = "|", size = 12, colour = ink) +
+  geom_text(data = tiers |> mutate(travel_tier = factor(travel_tier, rev(tier_levels))),
+            aes(avg, travel_tier, label = label), nudge_y = 0.36, colour = ink, size = 3.5) +
+  scale_colour_manual(values = c("8 most-traveled teams that season" = accent, "All other teams" = context)) +
+  scale_x_continuous(breaks = seq(-6, 8, 2), labels = \(v) ifelse(v > 0, paste0("+", v), v)) +
+  labs(title = "The 8 most-traveled teams beat their win totals 54% of the time; the least-traveled 38%",
+       subtitle = sprintf("Each dot = one team-season; black tick = tier average. Top 8 vs. bottom 8: p = %.2f, not significant.", p_tier),
+       x = "Wins above (+) or below (-) the Vegas win total", y = NULL, caption = src_line) +
+  theme_jack + theme(panel.grid.major.y = element_blank(), plot.title = element_text(size = 13.5))
+save_fig(p6, "jack_chart6_travel_tiers.png")
+```
+
+## 3.10 Jack's recorded checks
+
+These results were typed in by hand from Jack's runs, and some (the full re-run and the comparison with Wikipedia) were done outside this code, so they are not recalculated when the file is knitted.
+
+```{r jack-recorded-checks}
+checks <- tribble(
+  ~Check, ~Result,
+  "LLM vs. rule-based (regex) read", "381 of 383 numbers match (the other 2: the LLM correctly did math the article implied)",
+  "Evidence quotes", "383 of 383 found word for word in the article",
+  "Planted errors", "6 of 6 caught",
+  "Second outlet per season (win totals)", "Exact for 26–27 teams a season, rest within 1 win (r = 0.98)",
+  "Re-run from scratch", "Every mile and win total identical",
+  "Records vs. Wikipedia (2022)", "32 of 32 W-L-T match"
+)
+knitr::kable(checks)
+write_csv(checks, file.path(proc_dir, "jack_tableau_validation_checks.csv"))
+```
+
+```{r jack-options-reset, include=FALSE}
+knitr::opts_chunk$set(message = TRUE, warning = TRUE)
+```
+
+
+---
+
+# Part 4 - Shared: comparing the sources and the final dataset
+
+## 4.1 Rules that compare the sources
+
+The three members' data cover the same games and team-seasons through different sources, so they should agree on who played, the scores, and each team's record, and their travel figures should be close.
+
+```{r shared-rules}
+matched <- !is.na(merged$espn_game_id)
+
+add_rule("[Shared] Every API team-game row finds a match in the skill-yards file",
+         sum(!matched),
+         paste("Kept (left join). These are the suspended Bills-Bengals rows, which the",
+               "ESPN file leaves out"))
+
+add_rule("[Shared] Both sources agree on the opponent",
+         sum(matched & merged$opponent != merged$espn_opponent, na.rm = TRUE),
+         "Checked the crosswalk and week numbers")
+
+add_rule("[Shared] Both sources agree on the team's score",
+         sum(matched & merged$team_score != merged$espn_points, na.rm = TRUE),
+         "Used the API-Sports score")
+
+add_rule("[Shared] Both sources agree on whether the game was international",
+         sum(matched & merged$international != merged$espn_international, na.rm = TRUE),
+         "Reviewed the venues; kept both flags")
+
+add_rule("[Shared] Trip distances agree within 100 miles",
+         sum(matched & abs(merged$travel_miles - merged$espn_trip_miles_one_way) > 100,
+             na.rm = TRUE),
+         paste("Kept both columns. Andrew's miles use city-level coordinates and Evan's",
+               "use stadium coordinates"))
+
+sm <- season_merged %>%
+  mutate(road_diff = abs(api_road_miles_roundtrip - espn_miles_traveled) /
+                     pmax(espn_miles_traveled, 1))
+
+add_rule("[Shared] Every team-season is found in all three members' data (no failed joins)",
+         sum(is.na(sm$api_wins) | is.na(sm$espn_wins) | is.na(sm$stand_wins)),
+         "Fixed the team name so the three sources join")
+
+add_rule("[Shared] Win-loss-tie records agree between the API data (Andrew) and the ESPN schedules (Evan)",
+         sum(sm$api_wins != sm$espn_wins | sm$api_losses != sm$espn_losses |
+             sm$api_ties != sm$espn_ties, na.rm = TRUE),
+         "Reviewed the games behind each difference")
+
+add_rule("[Shared] Win-loss-tie records agree between the API data (Andrew) and the ESPN standings (Jack)",
+         sum(sm$api_wins != sm$stand_wins | sm$api_losses != sm$stand_losses |
+             sm$api_ties != sm$stand_ties, na.rm = TRUE),
+         "Reviewed the games behind each difference")
+
+add_rule("[Shared] Season road miles agree within 10%",
+         sum(sm$road_diff > 0.10, na.rm = TRUE),
+         paste("Kept both. Evan measures to the designated home team's stadium and Andrew",
+               "to the actual venue, so teams that played abroad differ"))
+```
+
+The rows behind the distance rules:
+
+```{r shared-rule-rows}
+# Games where the two trip distances differ by more than 100 miles
+merged %>%
+  filter(matched, abs(travel_miles - espn_trip_miles_one_way) > 100) %>%
+  mutate(difference = travel_miles - espn_trip_miles_one_way) %>%
+  select(season, week, team, opponent, venue_city, travel_miles,
+         espn_trip_miles_one_way, difference) %>%
+  arrange(desc(abs(difference)))
+
+# Team-seasons where road miles differ by more than 10%
+sm %>%
+  filter(road_diff > 0.10) %>%
+  mutate(difference_pct = round(100 * road_diff, 1)) %>%
+  select(season, team, api_road_miles_roundtrip, espn_miles_traveled, difference_pct) %>%
+  arrange(desc(difference_pct))
+```
+
+How the game-site labels in Evan's file line up with Andrew's international flag (the neutral-site games that are not international should be the one relocated Bills game):
+
+```{r shared-site-table}
+table(merged$espn_game_site, merged$international, useNA = "ifany")
+```
+
+## 4.2 How the three travel measures compare
+
+Each member measured a season's travel differently. Andrew's is the straight-line distance from the team's home city to each road venue, doubled for the trip home. Evan's is the round trip from the team's stadium to each road opponent's stadium. Jack's is the preseason projection published in news articles. They are not expected to match exactly, but they should rise and fall together, which the correlations show.
+
+```{r shared-travel-measures}
+travel_measures <- sm[, c("api_road_miles_roundtrip", "espn_miles_traveled", "art_miles_traveled")]
+round(cor(travel_measures, use = "pairwise.complete.obs"), 3)
+summary(travel_measures)
+```
+
+## 4.3 Validation table
+
+```{r shared-validation-table}
+validation_table <- bind_rows(rules)
+
+knitr::kable(validation_table)
+
+write.csv(validation_table, file.path(proc_dir, "validation_table.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+## 4.4 The final dataset
+
+**File:** `data/processed/nfl_team_season_merged.csv`. **One row is:** one team in one regular season (2022, 2023, or 2024), with columns from all three members.
+
+```{r shared-overview}
+dim(season_merged)                                                  # rows and columns
+colSums(is.na(season_merged))[colSums(is.na(season_merged)) > 0]   # columns with blanks
+```
+
+### Data dictionary: final dataset
+
+```{r shared-dictionary-season}
+season_descriptions <- tribble(
+  ~Column, ~Description, ~Source,
+  "season", "NFL season (2022, 2023, or 2024)", "All three (join key)",
+  "team", "Team's full name", "All three (join key)",
+  "conference", "AFC or NFC", "Jack - ESPN standings",
+  "team_abbr", "ESPN team abbreviation", "Jack - ESPN standings",
+  "api_wins", "Wins, counted from the API-Sports game results", "Andrew - API-American-Football",
+  "api_losses", "Losses, counted from the API-Sports game results", "Andrew - API-American-Football",
+  "api_ties", "Ties, counted from the API-Sports game results", "Andrew - API-American-Football",
+  "api_road_miles_roundtrip", "Season road travel: straight-line miles from the team's home city to each road venue, doubled for the trip home", "Andrew - derived (API-Sports + OpenCage)",
+  "espn_wins", "Wins, counted from the ESPN team schedules", "Evan - ESPN schedule feed (web scraping)",
+  "espn_losses", "Losses, counted from the ESPN team schedules", "Evan - ESPN schedule feed (web scraping)",
+  "espn_ties", "Ties, counted from the ESPN team schedules", "Evan - ESPN schedule feed (web scraping)",
+  "espn_miles_traveled", "Season road travel: round trip from the team's stadium to each road opponent's stadium", "Evan - derived (ESPN schedules + his stadium table)",
+  "stand_games", "Games played (16 for the 2022 Bills and Bengals)", "Jack - ESPN standings",
+  "stand_wins", "Wins", "Jack - ESPN standings",
+  "stand_losses", "Losses", "Jack - ESPN standings",
+  "stand_ties", "Ties", "Jack - ESPN standings",
+  "stand_win_pct", "Win percentage, a tie counted as half a win", "Jack - derived from ESPN standings",
+  "stand_home_win_pct", "Home win percentage", "Jack - derived from ESPN standings",
+  "stand_road_win_pct", "Road win percentage", "Jack - derived from ESPN standings",
+  "stand_point_diff", "Points scored minus points allowed", "Jack - ESPN standings",
+  "art_miles_traveled", "Projected season travel miles from the primary news article", "Jack - news articles, read by the LLM",
+  "art_miles_rank", "Rank within the season (1 = most miles)", "Jack - derived",
+  "art_miles_z", "Miles as a z-score within the season (0 = average team)", "Jack - derived",
+  "art_time_zones_crossed", "Time-zone changes for the season, when the article gives them", "Jack - news articles, read by the LLM",
+  "art_tz_z", "Time zones as a z-score within the season", "Jack - derived",
+  "art_travel_tier", "Top 8 (most miles), Middle 16, or Bottom 8 (fewest miles) within the season", "Jack - derived",
+  "art_travel_source", "Outlet of the article the miles came from", "Jack - news articles",
+  "art_travel_disputed", "TRUE if the second outlet gives different miles or time zones", "Jack - derived",
+  "vegas_win_total", "Preseason over/under win total", "Jack - news articles, read by the LLM",
+  "vegas_source", "Outlet (and sportsbook and date, where given) of the win total", "Jack - news articles",
+  "vegas_filled_from_secondary", "TRUE if the primary article had no line for the team and the second outlet's was used", "Jack - derived",
+  "vegas_disputed", "TRUE if the two outlets' lines differ by more than 1 win", "Jack - derived",
+  "wins_17", "Wins on a 17-game basis (win % x 17), so the 16-game 2022 Bills and Bengals compare fairly", "Jack - derived",
+  "wins_vs_vegas", "wins_17 minus the win total (positive = won more than Vegas expected)", "Jack - derived",
+  "vegas_result", "Over, Under, or Push against the win total", "Jack - derived"
+)
+
+season_dictionary <- tibble(
+  Column = names(season_merged),
+  Type   = sapply(season_merged, function(x) class(x)[1])
+) %>%
+  left_join(season_descriptions, by = "Column")
+
+sum(is.na(season_dictionary$Description))   # expect 0 (a column without a description)
+
+knitr::kable(season_dictionary)
+```
+
+## 4.5 The game-level dataset
+
+**File:** `data/processed/nfl_team_games_merged.csv`. **One row is:** one team in one regular-season game, 2022 to 2024 (Andrew's and Evan's data). The Tableau distance charts use this file.
+
+```{r shared-overview-games}
+dim(merged)                                  # rows and columns
+table(merged$result)
+colSums(is.na(merged))[colSums(is.na(merged)) > 0]   # columns with blanks
+```
+
+### Data dictionary: game-level dataset
+
+```{r shared-dictionary}
+descriptions <- tribble(
+  ~Column, ~Description, ~Source,
+  "game_id", "API-Sports game ID", "Andrew - API-American-Football",
+  "season", "NFL season (2022, 2023, or 2024)", "Andrew - API-American-Football",
+  "week", "Week label, such as Week 1", "Andrew - API-American-Football",
+  "week_num", "Week number (1 to 18)", "Andrew - derived from week",
+  "date", "Game date", "Andrew - API-American-Football",
+  "team", "Team this row is about (full name)", "Andrew - API-American-Football",
+  "opponent", "Opposing team", "Andrew - API-American-Football",
+  "home_away", "Home or Away designation", "Andrew - API-American-Football",
+  "result", "Win, Loss, Tie, or No contest", "Andrew - derived from scores",
+  "win", "1 = win, 0 = loss, blank = tie or no contest", "Andrew - derived from scores",
+  "team_score", "Points scored by the team", "Andrew - API-American-Football",
+  "opp_score", "Points scored by the opponent", "Andrew - API-American-Football",
+  "point_margin", "Team score minus opponent score", "Andrew - derived from scores",
+  "venue", "Stadium name", "Andrew - API-American-Football",
+  "venue_city", "City where the game was played", "Andrew - API-American-Football (spelling fixed)",
+  "team_home_city", "The team's home city", "Andrew - lookup table",
+  "international", "TRUE if played outside the US (London, Munich, Frankfurt, Mexico City, Sao Paulo)", "Andrew - derived from venue_city",
+  "game_status", "Completed, Tie, or Suspended / no contest", "Andrew - derived",
+  "origin_lat", "Latitude of the team's home city", "Andrew - OpenCage",
+  "origin_lon", "Longitude of the team's home city", "Andrew - OpenCage",
+  "venue_lat", "Latitude of the venue city", "Andrew - OpenCage",
+  "venue_lon", "Longitude of the venue city", "Andrew - OpenCage",
+  "travel_miles", "Straight-line miles from the team's home city to the venue city", "Andrew - derived (OpenCage + Haversine)",
+  "travel_bucket", "Distance group: 0 No travel, 1 Under 500, 2 500-999, 3 1,000-1,499, 4 1,500+", "Andrew - derived from travel_miles",
+  "espn_opponent", "Opponent name in Evan's file (used to check the join)", "Evan - skill-yards file",
+  "espn_game_id", "Game ID in Evan's file, such as 2022_01_KC_ARI", "Evan - skill-yards file",
+  "espn_game_site", "Home, Away, or Neutral", "Evan - skill-yards file",
+  "espn_venue", "Stadium name in Evan's file", "Evan - skill-yards file",
+  "espn_international", "TRUE if international in Evan's file", "Evan - skill-yards file",
+  "espn_trip_miles_one_way", "One-way trip miles in Evan's file (stadium coordinates)", "Evan - skill-yards file",
+  "espn_points", "Points scored by the team in Evan's file", "Evan - skill-yards file",
+  "espn_opp_points", "Points scored by the opponent in Evan's file", "Evan - skill-yards file",
+  "wr_rec_yards", "Receiving yards by the team's wide receivers in the game", "Evan - nflverse player stats (via his skill-yards file)",
+  "te_rec_yards", "Receiving yards by the team's tight ends in the game", "Evan - nflverse player stats (via his skill-yards file)",
+  "rb_rush_yards", "Rushing yards by the team's running backs in the game", "Evan - nflverse player stats (via his skill-yards file)",
+  "rb_rec_yards", "Receiving yards by the team's running backs in the game", "Evan - nflverse player stats (via his skill-yards file)",
+  "rb_scrimmage_yards", "Running back rushing plus receiving yards", "Evan - nflverse player stats (via his skill-yards file)",
+  "espn_trip_band", "Evan's trip group (Home, Short, Medium, Long, International)", "Evan - skill-yards file",
+  "wr_rec_yards_vs_team_avg", "WR receiving yards minus the team's average for that season", "Evan - skill-yards file",
+  "te_rec_yards_vs_team_avg", "TE receiving yards minus the team's average for that season", "Evan - skill-yards file",
+  "rb_scrimmage_yards_vs_team_avg", "RB scrimmage yards minus the team's average for that season", "Evan - skill-yards file"
+)
+
+dictionary <- tibble(
+  Column = names(merged),
+  Type   = sapply(merged, function(x) class(x)[1])
+) %>%
+  left_join(descriptions, by = "Column")
+
+sum(is.na(dictionary$Description))   # expect 0 (a column without a description)
+
+knitr::kable(dictionary)
+```
+
+## 4.6 Limitations
+
+- The three travel measures differ by design. Andrew's are straight-line estimates between city-level coordinates, not flight paths. Evan's use stadium coordinates. Jack's are preseason projections published in news articles, not measured travel.
+- Santa Clara was matched to the county rather than to Levi's Stadium, which shifts the San Francisco 49ers' location by roughly 20 miles in Andrew's distances.
+- Evan's ESPN team-season miles are measured to the designated home team's stadium, so games played abroad are not measured to the actual venue. Andrew's distances use the actual venue.
+- Team quality is controlled for only in Jack's analysis, which compares wins with the preseason Vegas win total. Andrew's and Evan's game-level results do not control for it, and it is likely a much larger driver of results than travel.
+- Jack's miles and win totals were read from articles by an LLM. Every value is checked against the article text, a second pattern-based read, and planted errors, but only the 12 articles used are covered, and a win total is one sportsbook's line on one date.
+- Articles can change or disappear. The saved copy of each article's text is used unless the data is refreshed.
+- Only three seasons are included. Each game-level distance group has only 146 to 247 away games, and there are only 96 team-seasons, so small differences can be chance.
+- The suspended Bills-Bengals game is treated as a no contest and is missing from Evan's files. The two tied games are excluded from win rates. Jack puts the 16-game 2022 Bills and Bengals on a 17-game basis before comparing them with Vegas.
+- Evan's skill-yards file was built from nflverse data. Its yards are checked against nflverse's weekly player stats, but the code for its game list, venues, and trip miles (from nflverse's schedule data and Evan's stadium table) wasn't shared, so those columns are used as provided.
+- Time zones crossed are available only per season, from Jack's articles. Rest days and weather are not included.

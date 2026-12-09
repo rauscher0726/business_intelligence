@@ -1,0 +1,649 @@
+---
+title: "02 - Clean and transform"
+subtitle: "Does distance traveled affect NFL team records? Cleaning each team member's data"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Who did what in this step
+
+| Part | Team member | What was cleaned or transformed | Input | Output (in `data/processed/`) |
+|---|---|---|---|---|
+| 1 | Andrew Rauscher | API games: regular season only, city spelling fixed, suspended game and international games flagged, reshaped to one row per team per game; geocoded cities checked | `data/raw/andrew/` | `andrew_matchups_clean.csv`, `andrew_team_games.csv`, `andrew_city_coordinates.csv` |
+| 2 | Evan Ticar | ESPN schedules turned into team-season records and round-trip road miles; skill-yards file given full team names; WR, TE, and RB yards rebuilt from the nflverse player stats | `data/raw/evan/` | `evan_team_season_travel.csv`, `evan_team_totals_travel.csv`, `evan_skill_yards_by_game.csv`, `evan_yards_rebuilt.csv`, `team_crosswalk.csv` |
+| 3 | Jack Hibbard | ESPN standings split into home and road records with win percentages; LLM travel and win-total rows checked for duplicates, matched to their articles, and reduced to one value per team-season (primary outlet, with the second outlet kept for comparison) | `data/raw/jack/` | `jack_standings_clean.csv`, `jack_travel_all_articles.csv`, `jack_travel_clean.csv`, `jack_win_totals_all_articles.csv`, `jack_win_totals_clean.csv` |
+
+Chunk labels start with the owner's name (`andrew-`, `evan-`, `jack-`, or `shared-`).
+
+```{r shared-packages, message=FALSE}
+library(dplyr)
+```
+
+```{r shared-paths}
+root       <- if (basename(getwd()) == "markdowns") normalizePath("..") else getwd()
+raw_andrew <- file.path(root, "data", "raw", "andrew")
+raw_evan   <- file.path(root, "data", "raw", "evan")
+raw_jack   <- file.path(root, "data", "raw", "jack")
+proc_dir   <- file.path(root, "data", "processed")
+dir.create(proc_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+---
+
+# Part 1 - Andrew Rauscher: API data
+
+## 1.1 Combine the three seasons and keep the regular season
+
+Preseason, playoff, and Pro Bowl rows are dropped. Each season should have 272 regular-season games.
+
+```{r andrew-read-raw}
+raw_games <- bind_rows(lapply(2022:2024, function(s) {
+  read.csv(file.path(raw_andrew, paste0("nfl_games_", s, ".csv")),
+           stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+}))
+
+table(raw_games$season, raw_games$stage)
+```
+
+```{r andrew-regular-season}
+matchups <- raw_games %>%
+  filter(stage == "Regular Season") %>%
+  mutate(
+    loser = case_when(
+      winner == home_team ~ away_team,
+      winner == away_team ~ home_team,
+      TRUE ~ NA_character_
+    ),
+    result = case_when(
+      winner == home_team ~ "Home win",
+      winner == away_team ~ "Away win",
+      TRUE ~ "Tie / no result"
+    ),
+    matchup = paste(away_team, "at", home_team)
+  ) %>%
+  select(game_id, season, week, date, home_team, away_team,
+         home_score, away_score, winner, loser, result, matchup,
+         venue, venue_city)
+
+nrow(matchups)   # expect 816
+```
+
+## 1.2 Fix city names and flag special games
+
+- **City spelling:** the API spells the Patriots' city "Foxboro" in 2022 and "Foxborough" afterward, and writes "Sao Paulo" without the accent. These are standardized so each place is one point on a map.
+- **Suspended game:** Bills at Bengals on 2023-01-02 (2022 season) was suspended after Damar Hamlin's cardiac arrest and never finished. The API still lists a winner, so it is marked as a no contest.
+- **International games:** flagged by venue city.
+
+```{r andrew-clean-matchups}
+# TRUE  = mark the suspended game as "No contest" (no winner or loser)
+# FALSE = keep the API's result, but still flag it
+treat_as_no_contest <- TRUE
+
+matchups_clean <- matchups %>%
+  mutate(
+    venue_city = case_when(
+      venue_city == "Foxboro"   ~ "Foxborough",
+      venue_city == "Sao Paulo" ~ "S\u00e3o Paulo",
+      TRUE                      ~ venue_city
+    ),
+    suspended_game = date == "2023-01-02" &
+                     home_team == "Cincinnati Bengals" &
+                     away_team == "Buffalo Bills",
+    international = venue_city %in% c("London", "Munich", "Frankfurt",
+                                      "Mexico City", "S\u00e3o Paulo")
+  )
+
+if (treat_as_no_contest) {
+  matchups_clean <- matchups_clean %>%
+    mutate(
+      winner = ifelse(suspended_game, NA, winner),
+      loser  = ifelse(suspended_game, NA, loser),
+      result = ifelse(suspended_game, "Tie / no result", result)
+    )
+}
+
+matchups_clean <- matchups_clean %>%
+  mutate(
+    game_status = case_when(
+      suspended_game              ~ "Suspended / no contest",
+      result == "Tie / no result" ~ "Tie",
+      TRUE                        ~ "Completed"
+    )
+  )
+```
+
+```{r andrew-clean-checks}
+nrow(matchups_clean)                       # 816
+table(matchups_clean$season)               # 272 per season
+table(matchups_clean$result)               # home wins, away wins, tie / no result
+table(matchups_clean$game_status)          # completed, tie, suspended
+sum(matchups_clean$international)          # 15 international games
+sort(unique(matchups_clean$venue_city))    # one Foxborough, one Sao Paulo
+sum(duplicated(matchups_clean$game_id))    # 0
+```
+
+```{r andrew-save-matchups}
+write.csv(matchups_clean, file.path(proc_dir, "andrew_matchups_clean.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+## 1.3 Reshape to one row per team per game
+
+Travel is a property of a team, not a game, so each game becomes two rows: one for the home team and one for the away team. Every row records the team's home city, the venue city, the result, and the point margin. Ties and the suspended game get a blank `win` so they do not count as wins or losses.
+
+```{r andrew-team-lookup}
+# Each team's home city, spelled the same way as venue_city in the data
+team_home_city <- data.frame(
+  team = c("Arizona Cardinals", "Atlanta Falcons", "Baltimore Ravens",
+           "Buffalo Bills", "Carolina Panthers", "Chicago Bears",
+           "Cincinnati Bengals", "Cleveland Browns", "Dallas Cowboys",
+           "Denver Broncos", "Detroit Lions", "Green Bay Packers",
+           "Houston Texans", "Indianapolis Colts", "Jacksonville Jaguars",
+           "Kansas City Chiefs", "Las Vegas Raiders", "Los Angeles Chargers",
+           "Los Angeles Rams", "Miami Dolphins", "Minnesota Vikings",
+           "New England Patriots", "New Orleans Saints", "New York Giants",
+           "New York Jets", "Philadelphia Eagles", "Pittsburgh Steelers",
+           "San Francisco 49ers", "Seattle Seahawks", "Tampa Bay Buccaneers",
+           "Tennessee Titans", "Washington Commanders"),
+  team_home_city = c("Glendale", "Atlanta", "Baltimore",
+                     "Orchard Park", "Charlotte", "Chicago",
+                     "Cincinnati", "Cleveland", "Arlington",
+                     "Denver", "Detroit", "Green Bay",
+                     "Houston", "Indianapolis", "Jacksonville",
+                     "Kansas City", "Las Vegas", "Inglewood",
+                     "Inglewood", "Miami Gardens", "Minneapolis",
+                     "Foxborough", "New Orleans", "East Rutherford",
+                     "East Rutherford", "Philadelphia", "Pittsburgh",
+                     "Santa Clara", "Seattle", "Tampa",
+                     "Nashville", "Landover"),
+  stringsAsFactors = FALSE
+)
+
+# Every team name in the data should be in the lookup
+setdiff(unique(c(matchups_clean$home_team, matchups_clean$away_team)),
+        team_home_city$team)   # expect character(0)
+```
+
+```{r andrew-reshape}
+home_rows <- matchups_clean %>%
+  transmute(game_id, season, date, week,
+            team = home_team, opponent = away_team, is_home = TRUE,
+            team_score = home_score, opp_score = away_score,
+            venue, venue_city, international, game_status, winner)
+
+away_rows <- matchups_clean %>%
+  transmute(game_id, season, date, week,
+            team = away_team, opponent = home_team, is_home = FALSE,
+            team_score = away_score, opp_score = home_score,
+            venue, venue_city, international, game_status, winner)
+
+team_games <- bind_rows(home_rows, away_rows) %>%
+  left_join(team_home_city, by = "team") %>%
+  mutate(
+    week_num  = as.integer(gsub("\\D", "", week)),
+    home_away = ifelse(is_home, "Home", "Away"),
+    result = case_when(
+      game_status == "Suspended / no contest" ~ "No contest",
+      game_status == "Tie"                    ~ "Tie",
+      winner == team                          ~ "Win",
+      TRUE                                    ~ "Loss"
+    ),
+    win = case_when(result == "Win"  ~ 1L,
+                    result == "Loss" ~ 0L,
+                    TRUE             ~ NA_integer_),
+    point_margin = ifelse(result == "No contest", NA, team_score - opp_score)
+  ) %>%
+  select(game_id, season, week, week_num, date, team, opponent, home_away,
+         result, win, team_score, opp_score, point_margin,
+         venue, venue_city, team_home_city, international, game_status) %>%
+  arrange(season, week_num, date, game_id, desc(home_away))
+
+nrow(team_games)                 # expect 1632 (816 x 2)
+table(team_games$result)         # expect Win 813, Loss 813, Tie 4, No contest 2
+table(team_games$home_away)      # expect 816 Home, 816 Away
+```
+
+```{r andrew-save-team-games}
+write.csv(team_games, file.path(proc_dir, "andrew_team_games.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+## 1.4 Check the city coordinates
+
+Each geocoded city must come back in the right country, in the right state (for US cities), and inside the continental US bounding box. The coordinates file is saved only if every city passes, so a bad match cannot slip into the distance calculation.
+
+```{r andrew-clean-coordinates}
+geo_raw <- read.csv(file.path(raw_andrew, "city_coordinates_raw.csv"),
+                    stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+
+geo_checked <- geo_raw %>%
+  mutate(
+    country_ok = !is.na(returned_country) & tolower(returned_country) == country_code,
+    state_ok   = is.na(expected_state) |
+                 (!is.na(returned_state) & returned_state == expected_state),
+    in_range   = country_code != "us" |
+                 (!is.na(latitude) & latitude > 24 & latitude < 50 &
+                  longitude > -125 & longitude < -66),
+    all_ok     = !is.na(latitude) & country_ok & state_ok & in_range
+  )
+
+problems <- geo_checked %>% filter(!all_ok)
+nrow(problems)   # expect 0
+
+if (nrow(problems) > 0) {
+  print(problems[, c("city", "query", "formatted", "returned_state", "returned_country")])
+  stop("Some cities failed the checks. Fix their search text in 01_acquire.Rmd, ",
+       "rerun it with refresh_data <- TRUE, and knit this file again.")
+}
+
+city_coordinates <- geo_checked %>% select(city, latitude, longitude)
+
+write.csv(city_coordinates, file.path(proc_dir, "andrew_city_coordinates.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+
+nrow(city_coordinates)   # expect 35
+```
+
+---
+
+# Part 2 - Evan Ticar: Web-scraped data
+
+## 2.1 Team records and road miles from the ESPN schedules
+
+Evan's method: a team's travel is the round trip from its home stadium to the stadium of each road opponent. Only completed games count. His stadium table and distance formula are used as written.
+
+```{r evan-stadiums}
+# Home stadium locations (Evan's table)
+evan_stadiums <- read.csv(text = "
+team,lat,lon
+ARI,33.53,-112.26
+ATL,33.76,-84.40
+BAL,39.28,-76.62
+BUF,42.77,-78.79
+CAR,35.23,-80.85
+CHI,41.86,-87.62
+CIN,39.10,-84.52
+CLE,41.51,-81.70
+DAL,32.75,-97.09
+DEN,39.74,-105.02
+DET,42.34,-83.05
+GB,44.50,-88.06
+HOU,29.68,-95.41
+IND,39.76,-86.16
+JAX,30.32,-81.64
+KC,39.05,-94.48
+LV,36.09,-115.18
+LAC,33.95,-118.34
+LAR,33.95,-118.34
+MIA,25.96,-80.24
+MIN,44.97,-93.26
+NE,42.09,-71.26
+NO,29.95,-90.08
+NYG,40.81,-74.07
+NYJ,40.81,-74.07
+PHI,39.90,-75.17
+PIT,40.45,-80.02
+SF,37.40,-121.97
+SEA,47.60,-122.33
+TB,27.98,-82.50
+TEN,36.17,-86.77
+WSH,38.91,-76.86", stringsAsFactors = FALSE)
+
+nrow(evan_stadiums)   # 32
+
+# Distance in miles between two points (Evan's formula)
+evan_miles_between <- function(lat1, lon1, lat2, lon2) {
+  r <- pi / 180
+  a <- sin((lat2 - lat1) * r / 2)^2 +
+       cos(lat1 * r) * cos(lat2 * r) * sin((lon2 - lon1) * r / 2)^2
+  2 * 3959 * asin(sqrt(a))
+}
+```
+
+```{r evan-team-season}
+espn_games_raw <- read.csv(file.path(raw_evan, "espn_schedule_games_raw.csv"),
+                           stringsAsFactors = FALSE)
+
+# Only games that were actually finished
+espn_completed <- espn_games_raw %>% filter(completed)
+
+# Road games: round trip from the team's stadium to the opponent's stadium
+espn_road <- espn_completed %>%
+  filter(home_away == "away") %>%
+  left_join(evan_stadiums %>% rename(home_lat = lat, home_lon = lon),
+            by = "team") %>%
+  left_join(evan_stadiums %>% rename(opponent = team, opp_lat = lat, opp_lon = lon),
+            by = "opponent") %>%
+  mutate(round_trip_miles = 2 * evan_miles_between(home_lat, home_lon, opp_lat, opp_lon))
+
+sum(is.na(espn_road$round_trip_miles))   # expect 0 (an abbreviation missing from the stadium table)
+
+# One row per team per season
+evan_results <- espn_completed %>%
+  group_by(season, team) %>%
+  summarise(wins   = sum(team_won),
+            losses = sum(!team_won & opp_won),
+            ties   = sum(!team_won & !opp_won),
+            .groups = "drop") %>%
+  left_join(espn_road %>%
+              group_by(season, team) %>%
+              summarise(miles_traveled = round(sum(round_trip_miles)), .groups = "drop"),
+            by = c("season", "team")) %>%
+  mutate(miles_traveled = ifelse(is.na(miles_traveled), 0, miles_traveled),
+         record = paste(wins, losses, ties, sep = "-")) %>%
+  select(season, team, wins, losses, ties, record, miles_traveled) %>%
+  arrange(season, desc(miles_traveled))
+
+nrow(evan_results)   # expect 96 (32 teams x 3 seasons)
+head(evan_results)
+
+# Three seasons added together, one row per team
+evan_totals <- evan_results %>%
+  group_by(team) %>%
+  summarise(wins = sum(wins), losses = sum(losses), ties = sum(ties),
+            miles_traveled = sum(miles_traveled), .groups = "drop") %>%
+  mutate(record = paste(wins, losses, ties, sep = "-")) %>%
+  arrange(desc(miles_traveled))
+```
+
+```{r evan-save-team-season}
+write.csv(evan_results, file.path(proc_dir, "evan_team_season_travel.csv"),
+          row.names = FALSE)
+write.csv(evan_totals, file.path(proc_dir, "evan_team_totals_travel.csv"),
+          row.names = FALSE)
+```
+
+## 2.2 Team-name crosswalk and the skill-yards file
+
+ESPN uses abbreviations (ARI, WSH, LV) and the API data uses full team names. This crosswalk lets Evan's data join to Andrew's.
+
+```{r evan-crosswalk}
+team_crosswalk <- data.frame(
+  abbr = c("ARI", "ATL", "BAL", "BUF", "CAR", "CHI", "CIN", "CLE",
+           "DAL", "DEN", "DET", "GB",  "HOU", "IND", "JAX", "KC",
+           "LV",  "LAC", "LAR", "MIA", "MIN", "NE",  "NO",  "NYG",
+           "NYJ", "PHI", "PIT", "SF",  "SEA", "TB",  "TEN", "WSH"),
+  team_name = c("Arizona Cardinals", "Atlanta Falcons", "Baltimore Ravens",
+                "Buffalo Bills", "Carolina Panthers", "Chicago Bears",
+                "Cincinnati Bengals", "Cleveland Browns", "Dallas Cowboys",
+                "Denver Broncos", "Detroit Lions", "Green Bay Packers",
+                "Houston Texans", "Indianapolis Colts", "Jacksonville Jaguars",
+                "Kansas City Chiefs", "Las Vegas Raiders", "Los Angeles Chargers",
+                "Los Angeles Rams", "Miami Dolphins", "Minnesota Vikings",
+                "New England Patriots", "New Orleans Saints", "New York Giants",
+                "New York Jets", "Philadelphia Eagles", "Pittsburgh Steelers",
+                "San Francisco 49ers", "Seattle Seahawks", "Tampa Bay Buccaneers",
+                "Tennessee Titans", "Washington Commanders"),
+  stringsAsFactors = FALSE
+)
+
+write.csv(team_crosswalk, file.path(proc_dir, "team_crosswalk.csv"), row.names = FALSE)
+```
+
+```{r evan-clean-skill-yards}
+skill_raw <- read.csv(file.path(raw_evan, "nfl_travel_skill_yards_by_game.csv"),
+                      stringsAsFactors = FALSE)
+
+evan_skill <- skill_raw %>%
+  left_join(team_crosswalk %>% rename(team = abbr), by = "team") %>%
+  left_join(team_crosswalk %>% rename(opponent = abbr, opponent_name = team_name),
+            by = "opponent") %>%
+  # Evan's file writes this flag as the text "True"/"False"; make it TRUE/FALSE
+  # so it can be compared with Andrew's international flag
+  mutate(international = as.logical(international))
+
+class(evan_skill$international)   # expect "logical"
+
+# Every abbreviation should have been matched
+sum(is.na(evan_skill$team_name) | is.na(evan_skill$opponent_name))   # expect 0
+nrow(evan_skill)                                                      # expect 1630 (815 games x 2)
+table(evan_skill$game_site)                                           # Home, Away, Neutral
+```
+
+```{r evan-save-skill-yards}
+write.csv(evan_skill, file.path(proc_dir, "evan_skill_yards_by_game.csv"),
+          row.names = FALSE)
+```
+
+## 2.3 Rebuild the yards from the nflverse player stats
+
+Each player's regular-season yards are added up by team and game: WR receiving, TE receiving, and RB rushing and receiving. nflverse's team codes `LA` and `WAS` become `LAR` and `WSH` to match Evan's file. The "vs. team average" columns are each game's yards minus the team's average for that season, over the same games as Evan's file (this is how his columns are defined).
+
+nflverse gives each player both a `position` and a `position_group` (which counts fullbacks as RBs). Evan's code doesn't say which he used, so both are tried and the one that matches his file better is kept.
+
+```{r evan-rebuild-yards}
+player_week <- bind_rows(lapply(2022:2024, function(s) {
+  read.csv(file.path(raw_evan, paste0("stats_player_week_", s, ".csv")), stringsAsFactors = FALSE)
+}))
+
+needed_cols  <- c("season", "week", "season_type", "team", "position", "position_group",
+                  "rushing_yards", "receiving_yards")
+missing_cols <- setdiff(needed_cols, names(player_week))
+if (length(missing_cols) > 0) {
+  stop("The nflverse files are missing these columns: ", paste(missing_cols, collapse = ", "))
+}
+
+nfl_to_espn <- c(LA = "LAR", WAS = "WSH")   # nflverse codes that differ from Evan's file
+yard_cols   <- c("wr_rec_yards", "te_rec_yards", "rb_rush_yards", "rb_rec_yards",
+                 "rb_scrimmage_yards")
+evan_games  <- evan_skill %>% select(season, week, team)
+
+evan_build_yards <- function(pos_col) {
+  player_week %>%
+    filter(season_type == "REG") %>%
+    mutate(pos  = .data[[pos_col]],
+           team = ifelse(team %in% names(nfl_to_espn), unname(nfl_to_espn[team]), team),
+           rushing_yards   = coalesce(as.numeric(rushing_yards), 0),
+           receiving_yards = coalesce(as.numeric(receiving_yards), 0)) %>%
+    group_by(season, week, team) %>%
+    summarise(wr_rec_yards  = sum(receiving_yards[pos %in% "WR"]),
+              te_rec_yards  = sum(receiving_yards[pos %in% "TE"]),
+              rb_rush_yards = sum(rushing_yards[pos %in% "RB"]),
+              rb_rec_yards  = sum(receiving_yards[pos %in% "RB"]),
+              .groups = "drop") %>%
+    mutate(rb_scrimmage_yards = rb_rush_yards + rb_rec_yards) %>%
+    semi_join(evan_games, by = c("season", "week", "team")) %>%   # same games as Evan's file
+    group_by(season, team) %>%
+    mutate(wr_rec_yards_vs_team_avg       = round(wr_rec_yards - mean(wr_rec_yards), 1),
+           te_rec_yards_vs_team_avg       = round(te_rec_yards - mean(te_rec_yards), 1),
+           rb_scrimmage_yards_vs_team_avg = round(rb_scrimmage_yards - mean(rb_scrimmage_yards), 1)) %>%
+    ungroup() %>%
+    mutate(position_field = pos_col)
+}
+
+# How many of Evan's team-games match on all five yardage columns
+evan_count_matches <- function(rebuilt) {
+  j <- inner_join(evan_skill[, c("season", "week", "team", yard_cols)], rebuilt,
+                  by = c("season", "week", "team"), suffix = c("_evan", "_nflverse"))
+  diffs <- abs(as.matrix(j[paste0(yard_cols, "_evan")]) - as.matrix(j[paste0(yard_cols, "_nflverse")]))
+  sum(rowSums(diffs > 0.5) == 0)
+}
+
+by_group    <- evan_build_yards("position_group")
+by_position <- evan_build_yards("position")
+
+data.frame(definition   = c("position_group", "position"),
+           rows_rebuilt = c(nrow(by_group), nrow(by_position)),
+           match_evan   = c(evan_count_matches(by_group), evan_count_matches(by_position)))
+
+evan_yards <- if (evan_count_matches(by_group) >= evan_count_matches(by_position)) by_group else by_position
+unique(evan_yards$position_field)   # the definition kept
+```
+
+```{r evan-save-rebuilt-yards}
+write.csv(evan_yards, file.path(proc_dir, "evan_yards_rebuilt.csv"), row.names = FALSE)
+```
+
+---
+
+# Part 3 - Jack Hibbard: Standings, travel miles, and win totals
+
+```{r jack-options, include=FALSE}
+# Jack's files hid messages and warnings. This applies to his part only and is undone at the end.
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+```{r jack-packages}
+library(tidyverse)
+```
+
+## 3.1 Read the raw files
+
+```{r jack-read}
+standings_raw <- read_csv(file.path(raw_jack, "standings_raw.csv"), show_col_types = FALSE)
+articles      <- read_csv(file.path(raw_jack, "articles_index.csv"), show_col_types = FALSE)
+
+read_llm <- function(path) {
+  if (!file.exists(path)) stop("Run 01_acquire.Rmd first: ", path, " is missing.")
+  read_csv(path, show_col_types = FALSE) |> filter(article_id %in% articles$article_id)
+}
+travel_raw <- read_llm(file.path(raw_jack, "llm_travel_extracted.csv"))
+wt_raw     <- read_llm(file.path(raw_jack, "llm_win_totals_extracted.csv"))
+```
+
+## 3.2 Standings: split the home and road records
+
+Records such as "5-3-1" are split into wins, losses, and ties. Win percentages count a tie as half a win.
+
+```{r jack-clean-standings}
+split_record <- function(x, prefix) {
+  tibble(x = x) |>
+    separate_wider_delim(x, "-", names = c("w", "l", "t"), too_few = "align_start") |>
+    mutate(across(everything(), \(v) as.integer(replace_na(v, "0")))) |>
+    rename_with(\(n) paste0(prefix, c(w = "_wins", l = "_losses", t = "_ties")[n]))
+}
+
+standings <- standings_raw |>
+  bind_cols(split_record(standings_raw$home, "home"), split_record(standings_raw$road, "road")) |>
+  mutate(
+    across(c(wins, losses, ties, point_diff), as.integer),
+    games         = wins + losses + ties,
+    win_pct       = (wins + 0.5 * ties) / games,
+    road_games    = road_wins + road_losses + road_ties,
+    road_win_pct  = (road_wins + 0.5 * road_ties) / road_games,
+    home_win_pct  = (home_wins + 0.5 * home_ties) / (home_wins + home_losses + home_ties)
+  ) |>
+  select(season, conference, team, team_abbr, games, wins, losses, ties, win_pct,
+         home_wins, home_losses, home_ties, home_win_pct,
+         road_wins, road_losses, road_ties, road_games, road_win_pct, point_diff)
+
+glimpse(standings)
+```
+
+## 3.3 Stop if the LLM listed a team twice
+
+A team listed twice by one article can't be merged one-to-one, so knitting stops with a message saying which article to re-extract. *Change:* Jack's code deleted every file in `data/processed/` before stopping. That folder now holds everyone's files, so only Jack's `jack_` files are deleted.
+
+```{r jack-guard}
+# A team listed twice by one article can't be merged one-to-one. Stop here with a clear
+# message instead of producing a dataset (or leaving an older one that looks fine).
+stop_on_dups <- function(df) {
+  dups <- df |> filter(!is.na(team)) |> count(article_id, team) |> filter(n > 1)
+  if (nrow(dups) > 0) {
+    # data/processed is shared by the whole team, so only Jack's files are removed
+    file.remove(list.files(proc_dir, pattern = "^jack_", full.names = TRUE))   # no stale outputs left behind
+    stop("The LLM returned the same team twice in one article: ",
+         paste(dups$article_id, dups$team, collapse = "; "),
+         ". Re-extract that article (delete its rows from the llm_*_extracted.csv file and re-knit 01).")
+  }
+  df
+}
+with_article <- \(df) df |>
+  left_join(select(articles, article_id, season, role, outlet, url), by = "article_id") |>
+  stop_on_dups()
+```
+
+## 3.4 Travel miles: one value per team-season
+
+The primary article's figure is used. The second outlet's figure is kept beside it, and `travel_disputed` marks teams where the two differ. Miles and time zones are also ranked and turned into z-scores within each season.
+
+```{r jack-clean-travel}
+travel_all <- travel_raw |> with_article() |>
+  select(article_id, season, role, outlet, team, miles_traveled, time_zones_crossed,
+         evidence, league_total_stated, url, extracted_on, model)
+
+travel <- travel_all |>
+  filter(role == "primary") |>
+  group_by(season) |>
+  mutate(teams_reported = n(),
+         miles_rank     = min_rank(desc(miles_traveled)),
+         miles_z        = (miles_traveled - mean(miles_traveled)) / sd(miles_traveled),
+         tz_z           = (time_zones_crossed - mean(time_zones_crossed)) / sd(time_zones_crossed)) |>
+  ungroup() |>
+  rename(travel_source = outlet, travel_url = url, travel_evidence = evidence) |>
+  left_join(travel_all |> filter(role == "secondary") |>
+              select(season, team, alt_travel_source = outlet, alt_miles = miles_traveled,
+                     alt_tz = time_zones_crossed),
+            by = c("season", "team"), relationship = "one-to-one") |>
+  mutate(travel_disputed = coalesce(alt_miles != miles_traveled, FALSE) |
+                           coalesce(alt_tz != time_zones_crossed, FALSE)) |>
+  select(season, team, miles_traveled, miles_rank, miles_z, time_zones_crossed, tz_z,
+         teams_reported, travel_source, travel_url, travel_evidence,
+         alt_travel_source, alt_miles, alt_tz, travel_disputed)
+
+travel |> group_by(season) |>
+  summarise(teams = n(), with_tz = sum(!is.na(time_zones_crossed)),
+            with_second_copy = sum(!is.na(alt_miles)), disputed = sum(travel_disputed))
+```
+
+## 3.5 Win totals: one line per team-season
+
+The primary article's line is used. When the primary article has no line for a team, the second outlet's line is used and marked `wt_filled_from_secondary`. Lines from the two outlets that are more than one win apart are marked `wt_disputed`.
+
+```{r jack-clean-win-totals}
+wt_all <- wt_raw |> with_article() |>
+  select(article_id, season, role, outlet, team, win_total, evidence, url, extracted_on, model)
+
+wt_primary   <- wt_all |> filter(role == "primary")
+wt_secondary <- wt_all |> filter(role == "secondary")
+
+# If the primary article has no line for a team (2022: the Browns were "off the board" at Tipico
+# while Deshaun Watson's suspension was unsettled), use the secondary article's line instead and
+# mark the row `wt_filled_from_secondary`.
+wt_fill <- wt_secondary |> anti_join(wt_primary, by = c("season", "team"))
+wt_fill |> select(season, team, outlet, win_total, evidence)
+
+win_totals <- bind_rows(wt_primary |> mutate(wt_filled_from_secondary = FALSE),
+                        wt_fill    |> mutate(wt_filled_from_secondary = TRUE)) |>
+  left_join(count(wt_primary, season, name = "wt_teams_reported"), by = "season") |>
+  rename(wt_source = outlet, wt_url = url, wt_evidence = evidence) |>
+  left_join(wt_secondary |> select(season, team, alt_wt_source = outlet, alt_win_total = win_total),
+            by = c("season", "team"), relationship = "one-to-one") |>
+  mutate(alt_win_total = if_else(wt_filled_from_secondary, NA_real_, alt_win_total),   # no self-comparison
+         alt_wt_source = if_else(wt_filled_from_secondary, NA_character_, alt_wt_source),
+         wt_gap = win_total - alt_win_total,
+         wt_disputed = coalesce(abs(wt_gap) > 1, FALSE)) |>
+  select(season, team, win_total, wt_teams_reported, wt_source, wt_url, wt_evidence,
+         wt_filled_from_secondary, alt_wt_source, alt_win_total, wt_gap, wt_disputed)
+
+win_totals |> group_by(season) |>
+  summarise(teams = n(), sum_of_totals = sum(win_total), with_second_line = sum(!is.na(alt_win_total)),
+            exact_match = sum(wt_gap == 0, na.rm = TRUE), disputed = sum(wt_disputed))
+```
+
+## 3.6 Save
+
+```{r jack-save}
+write_csv(standings,  file.path(proc_dir, "jack_standings_clean.csv"))
+write_csv(travel_all, file.path(proc_dir, "jack_travel_all_articles.csv"))
+write_csv(travel,     file.path(proc_dir, "jack_travel_clean.csv"))
+write_csv(wt_all,     file.path(proc_dir, "jack_win_totals_all_articles.csv"))
+write_csv(win_totals, file.path(proc_dir, "jack_win_totals_clean.csv"))
+```
+
+```{r jack-options-reset, include=FALSE}
+knitr::opts_chunk$set(message = TRUE, warning = TRUE)
+```
+
+
+---
+
+## Next step
+
+Open `03_merge.Rmd`.

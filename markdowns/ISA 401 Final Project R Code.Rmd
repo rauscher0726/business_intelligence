@@ -1,0 +1,806 @@
+---
+title: "ISA 401 Final Project R Code"
+author: "Andrew Rauscher"
+date: "2026-12-09"
+output: 
+  html_document:
+    toc: TRUE
+    toc_float: TRUE
+    number_sections: TRUE
+    code_folding: show
+    code_download: TRUE
+---
+
+```{r Initial Code/2024 Season}
+# The initial code
+
+library(httr)
+library(jsonlite)
+library(dplyr)
+
+# Read the key from .Renviron
+api_key <- Sys.getenv("APISPORTS_KEY")
+if (api_key == "") {
+  stop("API key not found. Add APISPORTS_KEY=your_key to .Renviron and restart R.")
+}
+
+base_url <- "https://v1.american-football.api-sports.io"
+
+# ---- 2. Function to pull one season of NFL games ----
+get_games <- function(season, league = 1) {
+  res <- GET(
+    url = paste0(base_url, "/games"),
+    add_headers(`x-apisports-key` = api_key),
+    query = list(league = league, season = season)
+  )
+  
+  stop_for_status(res)
+  parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"),
+                     simplifyVector = FALSE)
+  
+  # The API reports problems here (bad key, rate limit, etc.)
+  if (length(parsed$errors) > 0) {
+    print(parsed$errors)
+    stop("API returned an error. See message above.")
+  }
+  
+  parsed$response
+}
+
+# ---- 3. Pull the 2024 season and inspect one raw game ----
+games_raw <- get_games(season = 2024)
+length(games_raw)                    # number of games returned
+if (length(games_raw) == 0) stop("No games returned. Check your plan's season coverage.")
+str(games_raw[[1]], max.level = 3)   # confirm field names match the code below
+
+# ---- 4. Flatten into a clean table ----
+# Helper so missing/NULL fields become NA instead of causing errors
+val <- function(x) if (is.null(x)) NA else x
+
+games_df <- bind_rows(lapply(games_raw, function(g) {
+  home_score <- val(g$scores$home$total)
+  away_score <- val(g$scores$away$total)
+  
+  winner <- if (is.na(home_score) || is.na(away_score)) {
+    NA_character_            # game not played / no score yet
+  } else if (home_score > away_score) {
+    g$teams$home$name
+  } else if (away_score > home_score) {
+    g$teams$away$name
+  } else {
+    "Tie"
+  }
+  
+  data.frame(
+    game_id    = val(g$game$id),
+    season     = val(g$league$season),
+    stage      = val(g$game$stage),
+    week       = val(g$game$week),
+    date       = val(g$game$date$date),
+    home_team  = val(g$teams$home$name),
+    away_team  = val(g$teams$away$name),
+    home_score = home_score,
+    away_score = away_score,
+    winner     = winner,
+    venue      = val(g$game$venue$name),
+    venue_city = val(g$game$venue$city),
+    stringsAsFactors = FALSE
+  )
+}))
+
+# ---- 5. Look at the result and save it ----
+head(games_df)
+write.csv(games_df, "nfl_games_2024.csv", row.names = FALSE)
+
+
+# Checking to see if we are getting all of the games in the season
+
+nrow(games_df)                 # total rows
+table(games_df$stage)          # games per stage (regular season, playoffs, etc.)
+table(games_df$week)           # regular season should be about 16 games per week (14 to 16 during bye weeks)
+sum(is.na(games_df$venue))     # games missing a venue
+sum(is.na(games_df$venue_city))# games missing a city
+
+# The exact columns that we need 
+
+matchups_2024 <- games_df %>%
+  filter(stage == "Regular Season") %>%
+  select(date, week, home_team, away_team, winner, venue, venue_city)
+
+nrow(matchups_2024)        # should be 272
+head(matchups_2024, 20)
+View(matchups_2024)
+
+write.csv(matchups_2024, "nfl_2024_regular_season_matchups.csv", row.names = FALSE)
+```
+
+```{r Trying to save the csv}
+# Trying to save the csv 
+
+getwd()                  # shows the folder the CSV was saved in
+list.files(pattern = "nfl")   # confirms the file names
+```
+
+```{r 2023 season}
+# Code for the 2023 regular season games
+
+library(httr)
+library(jsonlite)
+library(dplyr)
+
+# Read the key from .Renviron
+api_key <- Sys.getenv("APISPORTS_KEY")
+if (api_key == "") {
+  stop("API key not found. Add APISPORTS_KEY=your_key to .Renviron and restart R.")
+}
+
+base_url <- "https://v1.american-football.api-sports.io"
+
+# ---- 2. Function to pull one season of NFL games ----
+get_games <- function(season, league = 1) {
+  res <- GET(
+    url = paste0(base_url, "/games"),
+    add_headers(`x-apisports-key` = api_key),
+    query = list(league = league, season = season)
+  )
+  
+  stop_for_status(res)
+  parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"),
+                     simplifyVector = FALSE)
+  
+  if (length(parsed$errors) > 0) {
+    print(parsed$errors)
+    stop("API returned an error. See message above.")
+  }
+  
+  parsed$response
+}
+
+# ---- 3. Pull the 2023 season ----
+games_raw_2023 <- get_games(season = 2023)
+length(games_raw_2023)
+if (length(games_raw_2023) == 0) stop("No games returned. Check your plan's season coverage.")
+
+# ---- 4. Flatten into a clean table ----
+val <- function(x) if (is.null(x)) NA else x
+
+games_df_2023 <- bind_rows(lapply(games_raw_2023, function(g) {
+  home_score <- val(g$scores$home$total)
+  away_score <- val(g$scores$away$total)
+  
+  winner <- if (is.na(home_score) || is.na(away_score)) {
+    NA_character_
+  } else if (home_score > away_score) {
+    g$teams$home$name
+  } else if (away_score > home_score) {
+    g$teams$away$name
+  } else {
+    "Tie"
+  }
+  
+  data.frame(
+    game_id    = val(g$game$id),
+    season     = val(g$league$season),
+    stage      = val(g$game$stage),
+    week       = val(g$game$week),
+    date       = val(g$game$date$date),
+    home_team  = val(g$teams$home$name),
+    away_team  = val(g$teams$away$name),
+    home_score = home_score,
+    away_score = away_score,
+    winner     = winner,
+    venue      = val(g$game$venue$name),
+    venue_city = val(g$game$venue$city),
+    stringsAsFactors = FALSE
+  )
+}))
+
+# ---- 5. Save the full pull (all stages) ----
+write.csv(games_df_2023, "nfl_games_2023.csv", row.names = FALSE)
+
+# ---- 6. Regular season matchups only ----
+matchups_2023 <- games_df_2023 %>%
+  filter(stage == "Regular Season") %>%
+  select(date, week, home_team, away_team, winner, venue, venue_city)
+
+write.csv(matchups_2023, "nfl_2023_regular_season_matchups.csv", row.names = FALSE)
+
+# ---- 7. Checks ----
+nrow(games_df_2023)                    # total rows (all stages)
+table(games_df_2023$stage)             # games per stage
+nrow(matchups_2023)                    # regular season, should be 272
+sum(is.na(games_df_2023$venue))        # missing venues
+sum(is.na(games_df_2023$venue_city))   # missing cities
+sum(duplicated(games_df_2023$game_id)) # should be 0
+
+head(matchups_2023, 20)
+View(matchups_2023)
+```
+
+```{r 2022 Season}
+# Now to do the 2022 season
+
+
+library(httr)
+library(jsonlite)
+library(dplyr)
+
+# Read the key from .Renviron
+api_key <- Sys.getenv("APISPORTS_KEY")
+if (api_key == "") {
+  stop("API key not found. Add APISPORTS_KEY=your_key to .Renviron and restart R.")
+}
+
+base_url <- "https://v1.american-football.api-sports.io"
+
+# ---- 2. Function to pull one season of NFL games ----
+get_games <- function(season, league = 1) {
+  res <- GET(
+    url = paste0(base_url, "/games"),
+    add_headers(`x-apisports-key` = api_key),
+    query = list(league = league, season = season)
+  )
+  
+  stop_for_status(res)
+  parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"),
+                     simplifyVector = FALSE)
+  
+  if (length(parsed$errors) > 0) {
+    print(parsed$errors)
+    stop("API returned an error. See message above.")
+  }
+  
+  parsed$response
+}
+
+# ---- 3. Pull the 2022 season ----
+games_raw_2022 <- get_games(season = 2022)
+length(games_raw_2022)
+if (length(games_raw_2022) == 0) stop("No games returned. Check your plan's season coverage.")
+
+# ---- 4. Flatten into a clean table ----
+val <- function(x) if (is.null(x)) NA else x
+
+games_df_2022 <- bind_rows(lapply(games_raw_2022, function(g) {
+  home_score <- val(g$scores$home$total)
+  away_score <- val(g$scores$away$total)
+  
+  winner <- if (is.na(home_score) || is.na(away_score)) {
+    NA_character_
+  } else if (home_score > away_score) {
+    g$teams$home$name
+  } else if (away_score > home_score) {
+    g$teams$away$name
+  } else {
+    "Tie"
+  }
+  
+  data.frame(
+    game_id    = val(g$game$id),
+    season     = val(g$league$season),
+    stage      = val(g$game$stage),
+    week       = val(g$game$week),
+    date       = val(g$game$date$date),
+    home_team  = val(g$teams$home$name),
+    away_team  = val(g$teams$away$name),
+    home_score = home_score,
+    away_score = away_score,
+    winner     = winner,
+    venue      = val(g$game$venue$name),
+    venue_city = val(g$game$venue$city),
+    stringsAsFactors = FALSE
+  )
+}))
+
+# ---- 5. Save the full pull (all stages) ----
+write.csv(games_df_2022, "nfl_games_2022.csv", row.names = FALSE)
+
+# ---- 6. Regular season matchups only ----
+matchups_2022 <- games_df_2022 %>%
+  filter(stage == "Regular Season") %>%
+  select(date, week, home_team, away_team, winner, venue, venue_city)
+
+write.csv(matchups_2022, "nfl_2022_regular_season_matchups.csv", row.names = FALSE)
+
+# ---- 7. Checks ----
+nrow(games_df_2022)                    # total rows (all stages)
+table(games_df_2022$stage)             # games per stage
+nrow(matchups_2022)                    # regular season, should be 272
+sum(is.na(games_df_2022$venue))        # missing venues
+sum(is.na(games_df_2022$venue_city))   # missing cities
+sum(duplicated(games_df_2022$game_id)) # should be 0
+sum(is.na(matchups_2022$winner))       # games with no winner (see note below)
+
+head(matchups_2022, 20)
+View(matchups_2022)
+```
+
+```{r Combining the Seasons}
+# Now we are going to combine all three of the seasons
+
+matchups_all <- bind_rows(
+  matchups_2022 %>% mutate(season = 2022),
+  matchups_2023 %>% mutate(season = 2023),
+  matchups_2024 %>% mutate(season = 2024)
+)
+
+nrow(matchups_all)   # should be 816 if all three seasons are complete (3 x 272)
+write.csv(matchups_all, "nfl_matchups_2022_2024.csv", row.names = FALSE)
+```
+
+```{r Fixing the above code}
+# Fixing the above code
+
+matchups_2024 <- games_df %>%
+  filter(stage == "Regular Season") %>%
+  select(date, week, home_team, away_team, winner, venue, venue_city)
+
+nrow(matchups_2024)   # should be 272
+```
+
+```{r Adding a loser column}
+
+# Adding a loser column
+
+matchups_all <- matchups_all %>%
+  mutate(
+    loser = case_when(
+      winner == home_team ~ away_team,
+      winner == away_team ~ home_team,
+      TRUE ~ NA_character_
+    ),
+    result = case_when(
+      winner == home_team ~ "Home win",
+      winner == away_team ~ "Away win",
+      TRUE ~ "Tie / no result"
+    ),
+    matchup = paste(away_team, "at", home_team)
+  )
+
+write.csv(matchups_all, "nfl_matchups_2022_2024.csv", row.names = FALSE)
+
+```
+
+```{r Cleaning up and fixing the csv}
+# Cleaning up and fixing the CSV
+
+
+# ---- 1. Setup ----
+library(dplyr)
+
+# Make sure the CSV is in your working directory (check with getwd())
+matchups_all <- read.csv("nfl_matchups_2022_2024.csv",
+                         stringsAsFactors = FALSE,
+                         fileEncoding = "UTF-8")
+
+nrow(matchups_all)   # should be 816
+
+# ---- 2. Choose how to handle the suspended Bills-Bengals game ----
+# TRUE  = mark it as "No contest" (no winner/loser)
+# FALSE = leave the API's result in place, but still flag it
+treat_as_no_contest <- TRUE
+
+# ---- 3. Clean the data ----
+international_cities <- c("London", "Munich", "Frankfurt", "Mexico City", "Sao Paulo")
+
+matchups_clean <- matchups_all %>%
+  mutate(
+    # Fix city spelling so Tableau maps each place once
+    venue_city = case_when(
+      venue_city == "Foxboro"   ~ "Foxborough",
+      venue_city == "Sao Paulo" ~ "São Paulo",
+      TRUE                      ~ venue_city
+    ),
+    
+    # Flag the suspended game (Bills at Bengals, played 2023-01-02, 2022 season)
+    suspended_game = date == "2023-01-02" &
+      home_team == "Cincinnati Bengals" &
+      away_team == "Buffalo Bills",
+    
+    # Flag international games (by city, checked before the São Paulo rename)
+    international = venue_city %in% c("London", "Munich", "Frankfurt",
+                                      "Mexico City", "São Paulo")
+  )
+
+# Optionally treat the suspended game as a no contest
+if (treat_as_no_contest) {
+  matchups_clean <- matchups_clean %>%
+    mutate(
+      winner = ifelse(suspended_game, NA, winner),
+      loser  = ifelse(suspended_game, NA, loser),
+      result = ifelse(suspended_game, "Tie / no result", result)
+    )
+}
+
+# Give every game a readable status for Tableau filters
+matchups_clean <- matchups_clean %>%
+  mutate(
+    game_status = case_when(
+      suspended_game               ~ "Suspended / no contest",
+      result == "Tie / no result"  ~ "Tie",
+      TRUE                         ~ "Completed"
+    )
+  )
+
+# ---- 4. Checks ----
+nrow(matchups_clean)                       # still 816
+table(matchups_clean$season)               # 272 per season
+table(matchups_clean$result)               # home / away / tie-or-no-result counts
+table(matchups_clean$game_status)          # completed, tie, suspended
+sum(matchups_clean$international)          # international games (15 expected)
+sort(unique(matchups_clean$venue_city))    # confirm one Foxborough and São Paulo
+sum(duplicated(matchups_clean))            # should be 0
+
+# ---- 5. Save the cleaned file ----
+write.csv(matchups_clean,
+          "nfl_matchups_2022_2024_clean.csv",
+          row.names = FALSE,
+          fileEncoding = "UTF-8")
+
+```
+
+```{r Updating the csvs to make them easier and better to chart on Tableau}
+# Updating the CSV's to make them easier and better to chart on Tableau
+
+
+
+
+# NFL travel project
+#   Part A: add the missing scores to the clean matchups file
+#   Part B: reshape to ONE ROW PER TEAM PER GAME
+#   Part C: add travel distance (run ONLY after you have coordinates)
+#
+# Run Parts A and B now. Save this script as UTF-8
+# (File > Save with Encoding > UTF-8) so "São Paulo" stays intact.
+# Needs these files in your working directory (check with getwd()):
+#   nfl_matchups_2022_2024_clean.csv
+#   nfl_games_2022.csv, nfl_games_2023.csv, nfl_games_2024.csv
+# ==============================================================
+
+library(dplyr)
+
+# ---------- PART A: add the missing scores ----------
+matchups <- read.csv("nfl_matchups_2022_2024_clean.csv",
+                     stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+
+# The full pulls from the API still have the scores
+scores <- bind_rows(
+  read.csv("nfl_games_2022.csv", stringsAsFactors = FALSE),
+  read.csv("nfl_games_2023.csv", stringsAsFactors = FALSE),
+  read.csv("nfl_games_2024.csv", stringsAsFactors = FALSE)
+) %>%
+  filter(stage == "Regular Season") %>%
+  select(game_id, season, date, home_team, away_team, home_score, away_score)
+
+nrow(scores)                                   # expect 816
+sum(duplicated(scores[, c("season", "date", "home_team", "away_team")]))  # expect 0
+
+matchups_scores <- matchups %>%
+  left_join(scores, by = c("season", "date", "home_team", "away_team"))
+
+nrow(matchups_scores)                          # expect 816 (no rows added or lost)
+sum(is.na(matchups_scores$home_score))         # expect 0
+
+# Sanity check: the winner we already had should match the scores
+check <- matchups_scores %>%
+  filter(game_status == "Completed") %>%
+  mutate(ok = (home_score > away_score & winner == home_team) |
+           (away_score > home_score & winner == away_team))
+sum(!check$ok, na.rm = TRUE)                   # expect 0
+
+write.csv(matchups_scores, "nfl_matchups_with_scores.csv",
+          row.names = FALSE, fileEncoding = "UTF-8")
+
+# ---------- PART B: one row per team per game ----------
+# Each team's home city (spelled the same way as venue_city in the data)
+team_home_city <- data.frame(
+  team = c("Arizona Cardinals", "Atlanta Falcons", "Baltimore Ravens",
+           "Buffalo Bills", "Carolina Panthers", "Chicago Bears",
+           "Cincinnati Bengals", "Cleveland Browns", "Dallas Cowboys",
+           "Denver Broncos", "Detroit Lions", "Green Bay Packers",
+           "Houston Texans", "Indianapolis Colts", "Jacksonville Jaguars",
+           "Kansas City Chiefs", "Las Vegas Raiders", "Los Angeles Chargers",
+           "Los Angeles Rams", "Miami Dolphins", "Minnesota Vikings",
+           "New England Patriots", "New Orleans Saints", "New York Giants",
+           "New York Jets", "Philadelphia Eagles", "Pittsburgh Steelers",
+           "San Francisco 49ers", "Seattle Seahawks", "Tampa Bay Buccaneers",
+           "Tennessee Titans", "Washington Commanders"),
+  team_home_city = c("Glendale", "Atlanta", "Baltimore",
+                     "Orchard Park", "Charlotte", "Chicago",
+                     "Cincinnati", "Cleveland", "Arlington",
+                     "Denver", "Detroit", "Green Bay",
+                     "Houston", "Indianapolis", "Jacksonville",
+                     "Kansas City", "Las Vegas", "Inglewood",
+                     "Inglewood", "Miami Gardens", "Minneapolis",
+                     "Foxborough", "New Orleans", "East Rutherford",
+                     "East Rutherford", "Philadelphia", "Pittsburgh",
+                     "Santa Clara", "Seattle", "Tampa",
+                     "Nashville", "Landover"),
+  stringsAsFactors = FALSE
+)
+
+# Confirm every team name in the data is in the lookup
+setdiff(unique(c(matchups_scores$home_team, matchups_scores$away_team)),
+        team_home_city$team)                   # expect character(0)
+
+home_rows <- matchups_scores %>%
+  transmute(game_id, season, date, week,
+            team = home_team, opponent = away_team, is_home = TRUE,
+            team_score = home_score, opp_score = away_score,
+            venue, venue_city, international, game_status, winner)
+
+away_rows <- matchups_scores %>%
+  transmute(game_id, season, date, week,
+            team = away_team, opponent = home_team, is_home = FALSE,
+            team_score = away_score, opp_score = home_score,
+            venue, venue_city, international, game_status, winner)
+
+team_games <- bind_rows(home_rows, away_rows) %>%
+  left_join(team_home_city, by = "team") %>%
+  mutate(
+    week_num   = as.integer(gsub("\\D", "", week)),
+    home_away  = ifelse(is_home, "Home", "Away"),
+    result = case_when(
+      game_status == "Suspended / no contest" ~ "No contest",
+      game_status == "Tie"                    ~ "Tie",
+      winner == team                          ~ "Win",
+      TRUE                                    ~ "Loss"
+    ),
+    win = case_when(result == "Win"  ~ 1L,
+                    result == "Loss" ~ 0L,
+                    TRUE             ~ NA_integer_),   # ties/no contest excluded
+    point_margin = ifelse(result == "No contest", NA, team_score - opp_score)
+  ) %>%
+  select(game_id, season, week, week_num, date, team, opponent, home_away,
+         result, win, team_score, opp_score, point_margin,
+         venue, venue_city, team_home_city, international, game_status) %>%
+  arrange(season, week_num, date, game_id, desc(home_away))
+
+nrow(team_games)                 # expect 1632 (816 x 2)
+table(team_games$result)         # expect Win 813, Loss 813, Tie 4, No contest 2
+table(team_games$home_away)      # expect 816 Home, 816 Away
+
+write.csv(team_games, "nfl_team_games.csv",
+          row.names = FALSE, fileEncoding = "UTF-8")
+
+# List of cities to look up with your coordinates API
+cities_needed <- data.frame(
+  city = sort(unique(c(team_games$venue_city, team_games$team_home_city)))
+)
+nrow(cities_needed)              # expect 35
+write.csv(cities_needed, "cities_needed.csv",
+          row.names = FALSE, fileEncoding = "UTF-8")
+```
+
+
+```{r Adding the GeoCode}
+# Adding the GeoCode
+
+
+
+# Geocode the 35 NFL venue / home cities with the OpenCage API
+#
+# Before running:
+#   1. .Renviron has a line:  OPENCAGE_KEY=your_opencage_key
+#      (keep your APISPORTS_KEY line too), then restart R.
+#   2. cities_needed.csv (made by nfl_travel_reshape.R) is in your
+#      working directory. Check with getwd().
+#
+# Output:
+#   city_coordinates.csv         -> city, latitude, longitude
+#                                   (this is what Part C needs)
+#   city_coordinates_checks.csv  -> everything, for reviewing results
+#
+# Free OpenCage plan = 1 request/second, so this takes about 40 seconds.
+# ==============================================================
+
+library(httr)
+library(jsonlite)
+library(dplyr)
+
+opencage_key <- Sys.getenv("OPENCAGE_KEY")
+if (opencage_key == "") {
+  stop("OpenCage key not found. Add OPENCAGE_KEY=your_key to .Renviron and restart R.")
+}
+
+# ---- 1. What to look up ----
+# Each city gets a state (or country) so ambiguous names like Glendale,
+# Arlington, and Cleveland land in the right place.
+# "S\u00e3o Paulo" is how R writes "São Paulo" safely.
+queries <- tribble(
+  ~city,              ~query,                          ~country_code, ~expected_state,
+  "Inglewood",        "Inglewood, California, USA",    "us", "California",
+  "Atlanta",          "Atlanta, Georgia, USA",         "us", "Georgia",
+  "Chicago",          "Chicago, Illinois, USA",        "us", "Illinois",
+  "Cincinnati",       "Cincinnati, Ohio, USA",         "us", "Ohio",
+  "Detroit",          "Detroit, Michigan, USA",        "us", "Michigan",
+  "Miami Gardens",    "Miami Gardens, Florida, USA",   "us", "Florida",
+  "East Rutherford",  "East Rutherford, New Jersey, USA", "us", "New Jersey",
+  "Landover",         "Landover, Maryland, USA",       "us", "Maryland",
+  "Charlotte",        "Charlotte, North Carolina, USA","us", "North Carolina",
+  "Houston",          "Houston, Texas, USA",           "us", "Texas",
+  "Nashville",        "Nashville, Tennessee, USA",     "us", "Tennessee",
+  "Minneapolis",      "Minneapolis, Minnesota, USA",   "us", "Minnesota",
+  "Glendale",         "Glendale, Arizona, USA",        "us", "Arizona",
+  "Arlington",        "Arlington, Texas, USA",         "us", "Texas",
+  "Seattle",          "Seattle, Washington, USA",      "us", "Washington",
+  "Kansas City",      "Kansas City, Missouri, USA",    "us", "Missouri",
+  "Cleveland",        "Cleveland, Ohio, USA",          "us", "Ohio",
+  "New Orleans",      "New Orleans, Louisiana, USA",   "us", "Louisiana",
+  "Pittsburgh",       "Pittsburgh, Pennsylvania, USA", "us", "Pennsylvania",
+  "Jacksonville",     "Jacksonville, Florida, USA",    "us", "Florida",
+  "Baltimore",        "Baltimore, Maryland, USA",      "us", "Maryland",
+  "Santa Clara",      "Santa Clara, California, USA",  "us", "California",
+  "Denver",           "Denver, Colorado, USA",         "us", "Colorado",
+  "Las Vegas",        "Las Vegas, Nevada, USA",        "us", "Nevada",
+  "Green Bay",        "Green Bay, Wisconsin, USA",     "us", "Wisconsin",
+  "Orchard Park",     "Orchard Park, New York, USA",   "us", "New York",
+  "Philadelphia",     "Philadelphia, Pennsylvania, USA","us", "Pennsylvania",
+  "Indianapolis",     "Indianapolis, Indiana, USA",    "us", "Indiana",
+  "Foxborough",       "Foxborough, Massachusetts, USA","us", "Massachusetts",
+  "Tampa",            "Tampa, Florida, USA",           "us", "Florida",
+  "London",           "London, United Kingdom",        "gb", NA_character_,
+  "Munich",           "Munich, Germany",               "de", NA_character_,
+  "Frankfurt",        "Frankfurt am Main, Germany",    "de", NA_character_,
+  "Mexico City",      "Mexico City, Mexico",           "mx", NA_character_,
+  "S\u00e3o Paulo",   "Sao Paulo, Brazil",             "br", NA_character_
+)
+
+# Make sure this list matches the cities in your data
+needed <- read.csv("cities_needed.csv", stringsAsFactors = FALSE,
+                   fileEncoding = "UTF-8")
+setdiff(needed$city, queries$city)   # expect character(0)  (cities missing from this list)
+setdiff(queries$city, needed$city)   # expect character(0)  (extra cities not in your data)
+
+# ---- 2. Function to look up one city ----
+val <- function(x) if (is.null(x)) NA else x
+
+empty_row <- function() {
+  data.frame(latitude = NA_real_, longitude = NA_real_, confidence = NA_real_,
+             formatted = NA_character_, returned_state = NA_character_,
+             returned_country = NA_character_, timezone = NA_character_,
+             stringsAsFactors = FALSE)
+}
+
+geocode_one <- function(query, country_code) {
+  res <- GET("https://api.opencagedata.com/geocode/v1/json",
+             query = list(q = query, key = opencage_key,
+                          countrycode = country_code, limit = 1))
+  
+  parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"),
+                     simplifyVector = FALSE)
+  
+  code <- parsed$status$code
+  if (is.null(code) || code != 200) {
+    warning("OpenCage problem for '", query, "': ",
+            val(parsed$status$message))
+    return(empty_row())
+  }
+  if (length(parsed$results) == 0) {
+    warning("No result for '", query, "'")
+    return(empty_row())
+  }
+  
+  r <- parsed$results[[1]]
+  data.frame(
+    latitude         = val(r$geometry$lat),
+    longitude        = val(r$geometry$lng),
+    confidence       = val(r$confidence),
+    formatted        = val(r$formatted),
+    returned_state   = val(r$components$state),
+    returned_country = val(r$components$country_code),
+    timezone         = val(r$annotations$timezone$name),
+    stringsAsFactors = FALSE
+  )
+}
+
+# ---- 3. Look up every city (1 per second) ----
+results <- vector("list", nrow(queries))
+for (i in seq_len(nrow(queries))) {
+  cat(i, "of", nrow(queries), ":", queries$city[i], "\n")
+  results[[i]] <- geocode_one(queries$query[i], queries$country_code[i])
+  Sys.sleep(1.1)
+}
+
+geocoded <- bind_cols(queries, bind_rows(results))
+
+# ---- 4. Check the results ----
+geocoded <- geocoded %>%
+  mutate(
+    country_ok = !is.na(returned_country) & tolower(returned_country) == country_code,
+    state_ok   = is.na(expected_state) |
+      (!is.na(returned_state) & returned_state == expected_state),
+    # Rough bounding box for the continental US
+    in_range   = country_code != "us" |
+      (!is.na(latitude) & latitude > 24 & latitude < 50 &
+         longitude > -125 & longitude < -66),
+    all_ok     = !is.na(latitude) & country_ok & state_ok & in_range
+  )
+
+# Look these over: city, what OpenCage matched, and the coordinates
+print(geocoded %>% select(city, formatted, latitude, longitude, confidence, all_ok),
+      n = 40, width = Inf)
+
+problems <- geocoded %>% filter(!all_ok)
+nrow(problems)       # expect 0
+problems %>% select(city, query, formatted, returned_state, returned_country)
+
+# ---- 5. Save ----
+write.csv(geocoded, "city_coordinates_checks.csv",
+          row.names = FALSE, fileEncoding = "UTF-8")
+
+if (nrow(problems) == 0) {
+  write.csv(geocoded %>% select(city, latitude, longitude),
+            "city_coordinates.csv", row.names = FALSE, fileEncoding = "UTF-8")
+  message("Saved city_coordinates.csv. You can now run Part C of nfl_travel_reshape.R.")
+} else {
+  message("Some cities failed the checks, so city_coordinates.csv was NOT saved. ",
+          "Review 'problems' above, fix those query strings, and rerun.")
+}
+
+```
+
+```{r Adding part C, which was a part of the code above}
+# Adding part C
+
+
+
+
+
+# ==============================================================
+# PART C: add travel distance
+# STOP HERE until you have a file called city_coordinates.csv with
+# exactly these three columns:  city, latitude, longitude
+# (one row for each city in cities_needed.csv, same spelling)
+# Then run the code below.
+# ==============================================================
+
+coords <- read.csv("city_coordinates.csv",
+                   stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+
+# Distance in miles between two latitude/longitude points (Haversine)
+haversine_miles <- function(lat1, lon1, lat2, lon2) {
+  r  <- pi / 180
+  dlat <- (lat2 - lat1) * r
+  dlon <- (lon2 - lon1) * r
+  a <- sin(dlat / 2)^2 + cos(lat1 * r) * cos(lat2 * r) * sin(dlon / 2)^2
+  3958.8 * 2 * asin(pmin(1, sqrt(a)))
+}
+
+team_games_dist <- team_games %>%
+  left_join(coords %>% rename(team_home_city = city,
+                              origin_lat = latitude, origin_lon = longitude),
+            by = "team_home_city") %>%
+  left_join(coords %>% rename(venue_city = city,
+                              venue_lat = latitude, venue_lon = longitude),
+            by = "venue_city") %>%
+  mutate(
+    travel_miles = round(haversine_miles(origin_lat, origin_lon,
+                                         venue_lat, venue_lon)),
+    travel_bucket = case_when(
+      travel_miles < 1    ~ "0 No travel",
+      travel_miles < 500  ~ "1 Under 500",
+      travel_miles < 1000 ~ "2 500-999",
+      travel_miles < 1500 ~ "3 1,000-1,499",
+      TRUE                ~ "4 1,500+"
+    )
+  )
+
+# Checks
+sum(is.na(team_games_dist$travel_miles))    # expect 0 (if not, a city name doesn't match)
+unique(team_games_dist$venue_city[is.na(team_games_dist$travel_miles)])
+summary(team_games_dist$travel_miles)
+table(team_games_dist$home_away, team_games_dist$travel_bucket)
+
+write.csv(team_games_dist, "nfl_team_games_with_distance.csv",
+          row.names = FALSE, fileEncoding = "UTF-8")
+
+
+with(team_games_dist, mean(win[home_away == "Away" & travel_miles >= 1], na.rm = TRUE))
+```
+
+
+
+
+
+
